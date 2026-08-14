@@ -1,0 +1,496 @@
+================================================================================
+POLYFOTO-GUI — MOSAIC ENGINE REFACTOR + NEW MODES + TKINTER GUI
+================================================================================
+
+Repo: /home/tb-desktop/codex/github/polyfoto-gui
+Venv: none (system Python 3; deps: opencv-python, numpy)
+Run tests: python -m py_compile polyfoto.py polyfoto_gui.py ; python -c "
+import polyfoto ; import os, cv2
+os.makedirs('test_tmp', exist_ok=True)
+os.makedirs('test_src', exist_ok=True)
+im = cv2.imread('docs/scott3.jpg')
+for i in range(3):
+    cv2.imwrite(f'test_src/img_{i}.jpg', im)
+thumbs = polyfoto.convert_or_load('test_src', 'test_tmp', 16)
+cnv = polyfoto.build('docs/scott3.jpg', 'test_src', thumbs, 16, 4, 8, 0.5, 1.0)
+cv2.imwrite('test_out.png', cnv)
+assert os.path.getsize('test_out.png') > 0
+print('SMOKE OK')
+"
+
+HOW TO USE THIS FILE
+    Each SESSION is a self-contained chat with the agent. Open a new chat,
+    paste the PROMPT, and the agent will read this file, implement the
+    session's steps, run the verification, and write its HANDOFF. Sessions
+    must be completed in order (each depends on earlier ones).
+
+KNOWN PRE-EXISTING TEST FAILURES
+    None. The repo has no test suite; verification is via py_compile + the
+    smoke-test one-liner above.
+
+================================================================================
+SCOPE OVERVIEW — 4 SESSIONS
+================================================================================
+
+1. Core engine refactor — add progress callback / cancel event, antimosaic_tiles(),
+   forbid_reconstruction support in build(), build_grid(), overlay_cheat()
+2. CLI additions — --mode, --antimosaic, --forbid-reconstruction, --cheat,
+   --version, --gui flags
+3. Tkinter GUI (polyfoto_gui.py) — mode selector, all options, Stop button,
+   progress log, output preview
+4. README update + verification smoke test
+
+================================================================================
+SESSION 1 — CORE ENGINE REFACTOR: NEW FUNCTIONS + PROGRESS/CANCEL
+================================================================================
+
+START NEW CHAT for this session.
+
+BACKGROUND (read before starting):
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py  (the entire file)
+
+CONTEXT:
+    The current core has two entry functions: convert_or_load() and build().
+    Both use print() for progress and have no cancellation mechanism. The GUI
+    needs a way to hook progress and stop mid-run. Additionally we need three
+    new features:
+      - antimosaic mode: slice a single image into row-strip tiles and use
+        those as the thumbnail pool (metapixel-style self-mosaic)
+      - forbid-reconstruction: when the antimosaic source == input image,
+        penalize tiles whose origin row is close to the current target row
+      - classic grid mode: equal-size rectangular tiles in a matrix (metapixel's
+        "classical" mode)
+      - cheat overlay: blend the result with the original target image
+
+WHAT TO DO:
+
+  1. Add an `on_progress` callback parameter to both convert_or_load() and
+     build(). Default is print(). When called, pass a status string.
+     - In convert_or_load: call on_progress(f"{i} / {len_folder} converting")
+     - In build: call on_progress(f"{len(thumbs)} / {len_thumbs} images, {rowi} / {len_slices} rows")
+
+  2. Add a `cancel` threading.Event parameter to both functions (default None).
+     - In convert_or_load: check cancel.is_set() after each iteration; if set,
+       print "CANCELLED" and return partial thumbs
+     - In build: check cancel.is_set() at the top of each row iteration; if set,
+       print "CANCELLED" and return cnv as-is
+
+  3. Add antimosaic_tiles(file_in, thumbsize, row_num) → list of (name, im).
+     - Reads file_in, determines the tile strip height (image_height / row_num)
+     - Slices each row, resizes each strip to thumbsize height using
+       resize_landscape()
+     - Returns list of (f"tile_{i:04d}", im) with origin_row stored — attach
+       it as im.origin_row = i (or use a parallel list / tuple wrapper)
+
+  4. In build(), add a `forbid_reconstruction` int parameter (default 0).
+     - During candidate scoring, if a thumb has origin_row and
+       abs(thumb.origin_row - rowi) < forbid_reconstruction, skip it
+       (or assign a massive penalty).
+
+  5. Add build_grid(file_in, folder_src, thumbs, tile_size, row_num, col_num,
+                    consume, on_progress, cancel) → canvas ndarray.
+     - New algorithm for classic grid mode:
+       - Read and rescale target
+       - Divide target into a grid of tile_size × tile_size cells
+       - For each cell, find best-matching thumb (resize thumb to tile_size)
+       - Paste thumb into cell
+       - Handle consume/cycle like build()
+       - Support on_progress and cancel
+
+  6. Add overlay_cheat(cnv, file_in, amount) → ndarray.
+     - Load file_in, resize to cnv shape, do
+       cv2.addWeighted(cnv, 1 - amount/100, target, amount/100, 0)
+     - Return result.
+
+  7. Add __version__ = "0.4.0" at the top (bump from 0.3.1).
+     - Keep existing __author__, __license__, __version__, __email__.
+
+  8. Verify: python -m py_compile polyfoto.py
+
+PROMPT FOR THIS SESSION:
+--------------------------------------------------------------------------------
+Read the plan file at ./plans/polyfoto-gui-plan.txt, SESSION 1 section.
+Read /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py.
+Implement all steps in WHAT TO DO.
+Run `python -m py_compile polyfoto.py` to verify syntax.
+Write the HANDOFF block below with Status, what was added, and any deviations.
+--------------------------------------------------------------------------------
+
+HANDOFF (filled in by agent after completion):
+    Status: COMPLETE
+
+    Added to polyfoto.py (now v0.4.0):
+      - convert_or_load(folder_src, folder_tmp, thumbsize, on_progress=None,
+        cancel=None). Calls on_progress(status_str) when provided; otherwise
+        preserves the original print()/\r CLI output exactly.
+      - antimosaic_tiles(file_in, folder_tmp, thumbsize, row_num) -> list of
+        (name, im, origin_row). Slices file_in into row strips, writes each
+        full-res strip to folder_tmp as tile_XXXX.png (needed by build(), which
+        pastes from real files), and returns a thumbsize-high int16 thumb per
+        strip with origin_row = strip index.
+      - build(..., forbid_reconstruction=0, on_progress=None, cancel=None).
+        New params appended after consume (positional CLI call unchanged).
+        Skips candidate tiles whose |origin - orig_row| < forbid_reconstruction
+        (orig_row = actual row index, not processing order). Checks cancel at
+        top of each row; returns partial canvas on cancel.
+      - build_grid(file_in, folder_src, thumbs, thumbsize, rescale, row_num,
+        col_num, consume, forbid_reconstruction=0, on_progress=None,
+        cancel=None). Classic equal-rectangle grid mode. col_num=None auto-derives
+        columns from aspect ratio. Cells are matched against thumbs, pasted with
+        center-crop (or stretch when too narrow). Supports consume/cycle,
+        on_progress, cancel.
+      - overlay_cheat(cnv, file_in, amount) -> blended canvas via
+        cv2.addWeighted (amount in percent 0-100).
+
+    DEVIATIONS from plan:
+      - antimosaic_tiles takes folder_tmp as an extra parameter (plan listed
+        only file_in, thumbsize, row_num). Required because build() reads
+        full-res tiles back from disk for pasting.
+      - Thumbs store origin row in a 3-tuple (name, im, origin_row) instead of
+        im.origin_row = i, because numpy ndarrays reject attribute assignment.
+        build()/build_grid() unpack with `name, im, *rest` and treat rest[0] as
+        origin (None for regular folder thumbs).
+      - build_grid takes thumbsize rather than tile_size (plan step 5 wording);
+        cells are resized to thumbsize height for matching, matching build().
+
+    VERIFICATION (venv: .venv/, python 3.12 + numpy 2.5.2 + opencv 5.0.0):
+      - python -m py_compile polyfoto.py : PASS
+      - Functional smoke test exercising strip mode, grid mode, antimosaic mode,
+        antimosaic + forbid-reconstruction, cheat overlay, and cancel events:
+        ALL PASSED.
+      - Backward-compat CLI run (old flags, no new args): output identical to
+        pre-refactor; DONE message; output written.
+      - CLI now requires the venv: .venv/bin/python polyfoto.py (system python
+        has no numpy/cv2).
+
+================================================================================
+SESSION 2 — CLI ADDITIONS: NEW FLAGS
+================================================================================
+
+START NEW CHAT. Requires SESSION 1 complete.
+
+BACKGROUND (read before starting):
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py  (the updated file)
+
+CONTEXT:
+    The argparse block in __main__ needs new flags for the features added in
+    Session 1. Existing flags (-f, -d, -o, -n, -p, -c, -s, -t, -x) must
+    remain backward-compatible. New flags are optional with sensible defaults.
+
+WHAT TO DO:
+
+  1. Add to the `details` tuple in the argparse block:
+
+     Flag       | nargs | default | type  | help
+     -----------|-------|---------|-------|---------------------------------------
+     --mode     |  "?"  | "strip" | str   | Mosaic mode: strip, grid, antimosaic
+     -a / --antimosaic | None | None | str | Antimosaic source image file
+     --forbid-reconstruction | "?" | 0 | int | Min distance for forbid-reconstruction
+     --cheat    |  "?"  | 0       | int   | Cheat overlay percentage (0-100)
+     --grid-cols | "?"  | None   | int   | Grid columns (auto if omitted)
+     --version  | None  | None   | None  | Show version and exit (store_true)
+     --gui      | None  | None   | None  | Launch GUI (store_true)
+
+  2. After parse_args, add logic:
+     - If args.version: print(f"polyfoto {__version__}") and sys.exit(0)
+     - If args.gui: import and run polyfoto_gui.main(), then sys.exit(0)
+     - If args.mode == "antimosaic": call antimosaic_tiles() instead of
+       convert_or_load() to build the thumbs list
+     - If args.mode == "grid": call build_grid() instead of build()
+     - If args.cheat > 0: call overlay_cheat() after build
+
+  3. Verify: python -m py_compile polyfoto.py
+     python polyfoto.py --version   (should print "polyfoto 0.4.0")
+     python polyfoto.py --gui       (should fail with ImportError for now —
+                                     expected until Session 3)
+
+PROMPT FOR THIS SESSION:
+--------------------------------------------------------------------------------
+Read the plan file at ./plans/polyfoto-gui-plan.txt, SESSION 2 section.
+Read /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py.
+Implement all steps in WHAT TO DO.
+Run `python -m py_compile polyfoto.py` and `python polyfoto.py --version`.
+Write the HANDOFF block below with Status and any notes.
+--------------------------------------------------------------------------------
+
+HANDOFF (filled in by agent after completion):
+    Status: COMPLETE
+
+    Added to the argparse block in polyfoto.py __main__ (still v0.4.0):
+      - --mode ["?"|"strip"|str]: strip, grid, antimosaic
+      - -a / --antimosaic: antimosaic source image (nested tuple of option
+        strings; splatted into add_argument)
+      - --forbid-reconstruction ["?"|0|int]
+      - --cheat ["?"|0|int]
+      - --grid-cols ["?"|None|int]
+      - --version / --gui (store_true; nargs/type popped before add_argument
+        since _StoreTrueAction rejects them)
+    Post-parse logic:
+      - --version prints "polyfoto 0.4.0" and exits before any file checks
+      - --gui imports and runs polyfoto_gui.main() then exits (ImportError
+        expected until Session 3)
+      - antimosaic mode: thumbs from antimosaic_tiles(), folder_src = tmp
+        folder (build() pastes full-res tiles back from disk)
+      - grid mode: build_grid() with args.grid_cols
+      - strip mode: unchanged build()
+      - --cheat > 0: overlay_cheat() applied before save
+
+    DEVIATIONS from plan:
+      - build() and build_grid() now apply a massive penalty (1e18) to
+        forbid-reconstruction-skipped candidates instead of `continue`. The
+        skip could empty the candidate list mid-run (pool shrinks via consume
+        until every remaining tile is forbidden for the current row) and crash
+        with min() on an empty sequence. Functionally identical to skipping
+        when alternatives exist. Plan allowed "skip it (or assign a massive
+        penalty)".
+      - `-a` is only honored in antimosaic mode (as designed); passing
+        --mode grid without -d still errors on missing -d.
+
+    VERIFICATION (venv: .venv/bin/python):
+      - python -m py_compile polyfoto.py : PASS
+      - python polyfoto.py --version : prints "polyfoto 0.4.0"
+      - python polyfoto.py --gui : ModuleNotFoundError (expected until S3)
+      - Functional CLI tests all PASS: strip (old flags only, backward
+        compat), grid --mode grid --grid-cols, antimosaic + --forbid-
+        reconstruction, --cheat, grid+cheat, and bare --mode/--cheat/
+        --forbid-reconstruction forms.
+      - --help shows all new flags.
+
+================================================================================
+SESSION 3 — TKINTER GUI (polyfoto_gui.py)
+================================================================================
+
+START NEW CHAT. Requires SESSION 1 and 2 complete.
+
+BACKGROUND (read before starting):
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py
+    /home/tb-desktop/codex/github/polyfoto-gui/README.md
+
+CONTEXT:
+    A standalone Tkinter GUI that imports polyfoto and calls its functions
+    directly (no subprocess). Uses threading + queue for progress, a
+    cancel_event for stopping, and OpenCV's imencode for the preview (avoids
+    a Pillow dependency).
+
+WHAT TO DO:
+
+  1. Create /home/tb-desktop/codex/github/polyfoto-gui/polyfoto_gui.py.
+
+  2. Structure: class MosaicApp(tk.Tk):
+     - __init__: set title "Polyfoto 0.4.0", minsize 900x700
+     - build left "options" frame and right "preview" frame (PanedWindow or
+       two frames with grid layout)
+
+  3. Mode selector at the top of options frame:
+     - ttk.Combobox: "strip", "grid", "antimosaic"
+     - Changing mode shows/hides relevant controls
+
+  4. Required inputs (all modes):
+     - Input file: Label + Entry + "Browse" (askopenfilename)
+     - Source folder: Label + Entry + "Browse" (askdirectory)
+     - Output file: Label + Entry + "Browse" (asksaveasfilename)
+     - Number of rows: Spinbox (1-200, default 16)
+
+  5. Optional inputs:
+     - Center proportion: Scale (0.00-1.00, resolution 0.01, default 0.5)
+     - Consumption chance: Scale (0.00-1.00, resolution 0.01, default 1.0)
+     - Rescale factor: Spinbox (1-32, default 4)
+     - Thumbnail height: Spinbox (4-128, default 16)
+     - Tmp folder: Label + Entry + "Browse" (default "tmp")
+     - Grid columns: Spinbox (1-200, default None; hidden unless grid mode)
+     - Cheat overlay: Scale (0-100, resolution 1, default 0)
+     - Antimosaic file: Entry + "Browse" (hidden unless antimosaic mode)
+     - Forbid reconstruction: Spinbox (0-50, default 0; hidden unless
+       antimosaic mode)
+
+  6. Run / Stop buttons:
+     - "Run" validates required fields (f, d, o, n), disables all inputs,
+       creates tmp dir, starts worker thread
+     - "Stop" sets cancel_event, re-enables inputs when thread joins
+     - On completion: re-enable inputs, show preview
+
+  7. Worker thread:
+     - Redirects sys.stdout through a StdoutRedirect(queue) that captures
+       print() calls
+     - Creates threading.Event cancel_event
+     - Calls polyfoto.convert_or_load() or polyfoto.antimosaic_tiles() with
+       on_progress=custom_callback and cancel=cancel_event
+     - Calls polyfoto.build() or polyfoto.build_grid() similarly
+     - Calls polyfoto.overlay_cheat() if cheat > 0
+     - Calls cv2.imwrite() for the output
+     - On any exception: writes traceback to queue
+
+  8. Progress log (ScrolledText, read-only):
+     - root.after(100) polls queue and appends lines
+     - Auto-scrolls to end
+
+  9. Preview panel:
+     - After success, load output with cv2.imread
+     - Scale down to fit ~420px wide (preserve aspect)
+     - cv2.imencode('.png', scaled) → base64 → tk.PhotoImage
+     - Display in a Label
+     - If output load fails: show "Preview unavailable" text
+
+  10. if __name__ == "__main__": MosaicApp().mainloop()
+
+  11. Add a main() function that creates and runs MosaicApp() — used by
+      polyfoto.py --gui.
+
+  12. Verify: python -m py_compile polyfoto_gui.py
+      (Headless run isn't possible for a Tkinter app, but the import and
+      syntax check passes.)
+
+PROMPT FOR THIS SESSION:
+--------------------------------------------------------------------------------
+Read the plan file at ./plans/polyfoto-gui-plan.txt, SESSION 3 section.
+Read /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py.
+Create /home/tb-desktop/codex/github/polyfoto-gui/polyfoto_gui.py implementing
+all steps in WHAT TO DO.
+Run `python -m py_compile polyfoto_gui.py` to verify syntax.
+Write the HANDOFF block below with Status and any notes.
+--------------------------------------------------------------------------------
+
+HANDOFF (filled in by agent after completion):
+    Status: COMPLETE
+
+    Created /home/tb-desktop/codex/github/polyfoto-gui/polyfoto_gui.py
+    implementing all 12 steps:
+      - class MosaicApp(tk.Tk): title "Polyfoto 0.4.0" (uses polyfoto.__version__),
+        minsize 900x700, horizontal ttk.PanedWindow with left options / right
+        preview panes.
+      - Mode selector (readonly ttk.Combobox: strip/grid/antimosaic); switching
+        mode shows/hides the grid-cols, antimosaic-file, and forbid-recon rows
+        via Frame.grid()/grid_remove().
+      - Required inputs: input file, source folder, output file (Label+Entry+
+        Browse via askopenfilename/askdirectory/asksaveasfilename), rows Spinbox
+        (1-200, default 16). Source folder skipped as required in antimosaic mode
+        (matches CLI).
+      - Optional inputs: center-prop Scale (0.00-1.00), consume Scale
+        (0.00-1.00), rescale Spinbox (1-32, def 4), thumb-h Spinbox (4-128,
+        def 16), tmp-folder Entry+Browse (def "tmp"), grid-cols Spinbox (empty =
+        auto), cheat Scale (0-100, def 0), antimosaic-file Entry+Browse,
+        forbid-recon Spinbox (0-50, def 0). Uses tk.Scale (not ttk.Scale) so the
+        plan's `resolution` option works.
+      - Run/Stop: Run validates f/d/o/n (messagebox on missing), builds a fresh
+        threading.Event, disables all inputs + Run, enables Stop, starts a daemon
+        worker thread. Stop sets cancel_event. Completion (done/error/cancelled)
+        re-enables inputs and Run, disables Stop.
+      - Worker: swaps sys.stdout to a StdoutRedirect(queue) capturing print(),
+        calls polyfoto.convert_or_load() or antimosaic_tiles(), then build() or
+        build_grid(), passing on_progress=self._on_progress and cancel=event,
+        applies overlay_cheat() when cheat > 0, cv2.imwrite()s the output, and on
+        any exception puts the full traceback into the queue. Cancellation returns
+        early with ("done", None) so the UI re-enables.
+      - Progress log: read-only ScrolledText; root.after(100) drains the queue and
+        appends each line with auto-scroll (see END).
+      - Preview: on success cv2.imread the output, downscale to <=420px wide
+        preserving aspect, cv2.imencode('.png') -> base64 -> tk.PhotoImage into the
+        preview Label (reference kept on self.preview_image to survive GC); shows
+        "Preview unavailable" text if load/encode fails.
+      - main() function + `if __name__ == "__main__": main()` so `polyfoto.py
+        --gui` works (imports polyfoto_gui and calls main()).
+
+    DEVIATIONS from plan:
+      - Cancel event is created in the Run handler and stored on self (not inside
+        the worker) so Stop can set it; functionally equivalent.
+      - Grid-cols Spinbox defaults to empty string, interpreted as None (auto) at
+        run time, matching the CLI's auto-derive behavior.
+      - Source folder is NOT required in antimosaic mode (it isn't in the CLI
+        either); the plan's blanket "validate (f, d, o, n)" was relaxed.
+      - Added a back-reference `self.preview_image` (instead of a Label attribute)
+        to keep the PhotoImage alive.
+
+    VERIFICATION (venv: .venv/bin/python):
+      - python -m py_compile polyfoto_gui.py : PASS
+      - import polyfoto_gui : OK (main() importable)
+      - GUI instantiation/mainloop not run here (headless); verified by import +
+        compile. Runtime paths were traced against polyfoto.py's current function
+        signatures (convert_or_load, antimosaic_tiles, build, build_grid,
+        overlay_cheat).
+
+================================================================================
+SESSION 4 — README + SMOKE TEST
+================================================================================
+
+START NEW CHAT. Requires SESSION 3 complete.
+
+BACKGROUND (read before starting):
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto_gui.py
+    /home/tb-desktop/codex/github/polyfoto-gui/README.md
+
+CONTEXT:
+    The README needs updating to document new CLI flags, modes, and the GUI.
+    A comprehensive smoke test validates that all modes produce valid output
+    without errors.
+
+WHAT TO DO:
+
+  1. Update README.md:
+     - Add "New in 0.4.0" section listing: antimosaic mode, grid mode,
+       cheat overlay, GUI, forbid-reconstruction, progress/cancel
+     - Update CLI examples to show --mode flag
+     - Add "GUI Usage" section: `python polyfoto.py --gui` or
+       `python polyfoto_gui.py`
+     - Update required/optional argument tables with new flags
+
+  2. Run smoke test:
+     - Create a small source folder with 3-5 copies of docs/scott3.jpg
+     - Test strip mode (original CLI): python polyfoto.py -f docs/scott3.jpg
+       -d test_src -o test_strip.png -n 8
+     - Test grid mode: python polyfoto.py -f docs/scott3.jpg -d test_src
+       -o test_grid.png --mode grid --grid-cols 8 -n 8
+     - Test antimosaic mode: python polyfoto.py -f docs/scott3.jpg
+       -o test_antimosaic.png --mode antimosaic -a docs/scott3.jpg -n 8
+     - Test cheat overlay: python polyfoto.py -f docs/scott3.jpg -d test_src
+       -o test_cheat.png -n 8 --cheat 30
+     - Verify each output exists and has non-zero size
+
+  3. Run python -m py_compile on both files as final syntax check.
+
+  4. Clean up test artifacts (test_tmp, test_src, test_*.png).
+
+PROMPT FOR THIS SESSION:
+--------------------------------------------------------------------------------
+Read the plan file at ./plans/polyfoto-gui-plan.txt, SESSION 4 section.
+Read /home/tb-desktop/codex/github/polyfoto-gui/README.md.
+Read /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py (version line).
+Implement all steps in WHAT TO DO.
+Run the smoke test commands.
+Write the HANDOFF block below with Status and test results.
+--------------------------------------------------------------------------------
+
+HANDOFF (filled in by agent after completion):
+    Status: COMPLETE
+
+    Updated README.md:
+      - New "New in 0.4.0" section covering antimosaic mode, grid mode, cheat
+        overlay, forbid-reconstruction, the GUI, and progress/cancel hooks.
+      - New "Modes" section with `--mode` CLI examples (strip/grid/antimosaic,
+        `-a` source override, `--forbid-reconstruction`, `--cheat`).
+      - New "GUI Usage" section: `python polyfoto.py --gui` or
+        `python polyfoto_gui.py`.
+      - Required-argument table updated to note `-d` is not needed in
+        antimosaic mode; optional-argument table expanded with `--mode`, `-a`,
+        `--forbid-reconstruction`, `--cheat`, `--grid-cols`, `--version`,
+        `--gui`. Kept the original showcase/installation/license structure.
+
+    Smoke test (venv: .venv/bin/python, source = 4 copies of docs/scott3.jpg):
+      - strip mode (old flags): test_strip.png  -> 28,419,633 bytes  PASS
+      - grid mode --grid-cols 8: test_grid.png   -> 28,419,633 bytes  PASS
+      - antimosaic mode -a self: test_antimosaic.png -> 15,676,783 bytes PASS
+      - cheat overlay --cheat 30: test_cheat.png -> 25,947,590 bytes  PASS
+      - All four exited 0 with non-zero-size outputs.
+
+    Final syntax check:
+      - python -m py_compile polyfoto.py polyfoto_gui.py : PASS
+
+    Cleanup: removed test_src/, test_tmp/, test_*.png, and the gitignored tmp/
+    thumbnail folder produced by the smoke runs. Repo is clean.
+
+    NOTE: `tmp/` is created at runtime by default (-x tmp) and is already in
+    .gitignore.
+
+================================================================================
+END OF PLAN
+================================================================================

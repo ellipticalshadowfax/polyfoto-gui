@@ -8,6 +8,22 @@ Create image mosaics.
 -|-
 <img src="docs/bna_science_mosaic.jpg" width="100%" height="auto">|<img src="docs/scott3_mosaic.jpg" width="100%" height="auto">
 
+## New in 0.4.0
+
+- **Antimosaic mode** (`--mode antimosaic`): slice a single image into row
+  strips and use those as the tile pool for a self-mosaic.
+- **Grid mode** (`--mode grid`): classic equal-rectangle tile matrix instead of
+  variable-width strip rows.
+- **Cheat overlay** (`--cheat N`): blend the finished mosaic with the original
+  target image for a subtle "cheat" effect.
+- **Forbid reconstruction** (`--forbid-reconstruction N`): in antimosaic mode,
+  skip tiles whose origin row is closer than `N` rows to the current target row.
+- **Graphical interface**: a Tkinter GUI (`python polyfoto.py --gui` or
+  `python polyfoto_gui.py`) with a mode selector, all options, Stop button,
+  progress log, and output preview.
+- **Progress / cancel**: engine functions accept `on_progress` and `cancel`
+  hooks so long runs can report status and be stopped.
+
 ## Installation
 
 Clone this repository to your local machine with git, then install with
@@ -19,6 +35,8 @@ cd polyfoto
 python setup.py install
 ```
 
+Polyfoto depends on `opencv-python` and `numpy`.
+
 ## Getting Started
 
 Run the program with Python.
@@ -27,15 +45,57 @@ Run the program with Python.
 python polyfoto.py -f input.png -d sources -o output.png -n 16
 ```
 
+### Modes
+
+Pass `--mode` to pick the mosaic algorithm.
+
+```bash
+# strip mode (default)
+python polyfoto.py -f input.png -d sources -o output.png -n 16
+
+# grid mode, 8 columns
+python polyfoto.py -f input.png -d sources -o output.png -n 16 --mode grid --grid-cols 8
+
+# antimosaic mode (no -d needed; uses the target itself as the tile source)
+python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic
+
+# antimosaic from a different source image
+python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic -a other.png
+
+# antimosaic with forbid-reconstruction and a 30% cheat overlay
+python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --forbid-reconstruction 4 --cheat 30
+```
+
+### GUI Usage
+
+Launch the Tkinter interface with either command:
+
+```bash
+python polyfoto.py --gui
+python polyfoto_gui.py
+```
+
+Pick a mode, fill in the input/output fields, and press **Run**. Use **Stop**
+to cancel a long run; the progress log and preview update live.
+
 ### Required arguments
 
 - `-f` : Input file name. This is the target to recreate.
 - `-d` : Input folder name. Contains images used to recreate the target.
+  Not needed in antimosaic mode.
 - `-o` : Output file name. Name of the rendered canvas.
 - `-n` : Number of rows. How many rows of images should be used in recreation?
 
 ### Optional arguments
 
+- `--mode` : Mosaic mode. One of `strip`, `grid`, `antimosaic`. Default `strip`.
+- `-a`, `--antimosaic` : Antimosaic source image file. Defaults to the target
+  image. Only used in antimosaic mode.
+- `--forbid-reconstruction` : Minimum row distance for forbid-reconstruction.
+  Only used in antimosaic mode.
+- `--cheat` : Cheat overlay percentage (0-100). `0` disables the overlay.
+- `--grid-cols` : Grid columns for grid mode. Auto-derived from the aspect
+  ratio if omitted.
 - `-p` : Proportional center of construction. 0 being the top of the canvas, 1
   being the bottom.
 - `-c` : Proportional chance to consume image. 0 means no image is consumed, 1 each image always consumed
@@ -43,6 +103,8 @@ python polyfoto.py -f input.png -d sources -o output.png -n 16
 - `-t` : Pixel height of thumbnails. Used for the math operations, 16px height
   by default.
 - `-x` : Output folder name for thumbnails. "tmp" by default.
+- `--version` : Print the version and exit.
+- `--gui` : Launch the GUI instead of running from the command line.
 
 ## License
 

@@ -1,0 +1,405 @@
+import base64
+import os
+import queue
+import sys
+import threading
+import traceback
+import tkinter as tk
+from tkinter import filedialog
+from tkinter import messagebox
+from tkinter import scrolledtext
+from tkinter import ttk
+
+import cv2
+
+import polyfoto
+
+
+class StdoutRedirect(object):
+    def __init__(self, q):
+        self.q = q
+
+    def write(self, text):
+        if text.strip():
+            self.q.put(("log", text))
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+class MosaicApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Polyfoto {}".format(polyfoto.__version__))
+        self.minsize(900, 700)
+        self.queue = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.worker = None
+        self.inputs = list()
+        self._build_layout()
+        self._build_options()
+        self._build_preview()
+        self.var_mode.trace("w", self._on_mode_change)
+        self._on_mode_change()
+        self.after(100, self._poll_queue)
+
+    def _build_layout(self):
+        pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        pane.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        self.options = ttk.Frame(pane, padding=6)
+        self.preview = ttk.Frame(pane, padding=6)
+        pane.add(self.options, weight=1)
+        pane.add(self.preview, weight=2)
+
+    def _build_options(self):
+        f = self.options
+        f.columnconfigure(1, weight=1)
+        row = 0
+
+        ttk.Label(f, text="Mode").grid(row=row, column=0, sticky="w", pady=2)
+        self.var_mode = tk.StringVar(value="strip")
+        self.combo_mode = ttk.Combobox(
+            f, textvariable=self.var_mode,
+            values=("strip", "grid", "antimosaic"), state="readonly")
+        self.combo_mode.grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
+        row += 1
+
+        self.var_f = tk.StringVar()
+        self._add_field(f, row, "Input file", self.var_f,
+                        lambda: self._browse_file(self.var_f))
+        row += 1
+
+        self.var_d = tk.StringVar()
+        self._add_field(f, row, "Source folder", self.var_d,
+                        lambda: self._browse_dir(self.var_d))
+        row += 1
+
+        self.var_o = tk.StringVar()
+        self._add_field(f, row, "Output file", self.var_o,
+                        lambda: self._browse_save(self.var_o))
+        row += 1
+
+        self.var_n = tk.StringVar(value="16")
+        self._add_spin(f, row, "Rows", self.var_n, 1, 200)
+        row += 1
+
+        self.var_p = tk.DoubleVar(value=0.5)
+        self._add_scale(f, row, "Center prop", self.var_p, 0.0, 1.0, 0.01)
+        row += 1
+
+        self.var_c = tk.DoubleVar(value=1.0)
+        self._add_scale(f, row, "Consume", self.var_c, 0.0, 1.0, 0.01)
+        row += 1
+
+        self.var_s = tk.StringVar(value="4")
+        self._add_spin(f, row, "Rescale", self.var_s, 1, 32)
+        row += 1
+
+        self.var_t = tk.StringVar(value="16")
+        self._add_spin(f, row, "Thumb h", self.var_t, 4, 128)
+        row += 1
+
+        self.var_x = tk.StringVar(value="tmp")
+        self._add_field(f, row, "Tmp folder", self.var_x,
+                        lambda: self._browse_dir(self.var_x))
+        row += 1
+
+        self.var_grid = tk.StringVar(value="")
+        self.frame_grid = ttk.Frame(f)
+        self.frame_grid.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_grid, text="Grid cols").grid(row=0, column=0, sticky="w")
+        sp_grid = ttk.Spinbox(self.frame_grid, from_=1, to=200,
+                              textvariable=self.var_grid, width=8)
+        sp_grid.grid(row=0, column=1, sticky="ew", padx=4)
+        self.inputs.append(sp_grid)
+        row += 1
+
+        self.var_cheat = tk.IntVar(value=0)
+        self._add_scale(f, row, "Cheat %", self.var_cheat, 0, 100, 1)
+        row += 1
+
+        self.var_a = tk.StringVar()
+        self.frame_a = ttk.Frame(f)
+        self.frame_a.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_a, text="Antimosaic file").grid(row=0, column=0, sticky="w")
+        ent_a = ttk.Entry(self.frame_a, textvariable=self.var_a)
+        ent_a.grid(row=0, column=1, sticky="ew", padx=4)
+        btn_a = ttk.Button(self.frame_a, text="Browse",
+                           command=lambda: self._browse_file(self.var_a))
+        btn_a.grid(row=0, column=2, padx=(0, 4))
+        self.inputs += [ent_a, btn_a]
+        row += 1
+
+        self.var_forbid = tk.StringVar(value="0")
+        self.frame_forbid = ttk.Frame(f)
+        self.frame_forbid.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_forbid, text="Forbid recon").grid(row=0, column=0, sticky="w")
+        sp_forbid = ttk.Spinbox(self.frame_forbid, from_=0, to=50,
+                                textvariable=self.var_forbid, width=8)
+        sp_forbid.grid(row=0, column=1, sticky="ew", padx=4)
+        self.inputs.append(sp_forbid)
+        row += 1
+
+        row += 1
+        btns = ttk.Frame(f)
+        btns.grid(row=row, column=0, columnspan=3, sticky="ew", pady=8)
+        self.btn_run = ttk.Button(btns, text="Run", command=self._run)
+        self.btn_run.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        self.btn_stop = ttk.Button(btns, text="Stop", command=self._stop,
+                                   state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
+        row += 1
+
+        ttk.Label(f, text="Progress").grid(row=row, column=0, sticky="w", pady=(8, 2))
+        row += 1
+        self.log = scrolledtext.ScrolledText(f, state="disabled", height=10,
+                                             wrap="word")
+        self.log.grid(row=row, column=0, columnspan=3, sticky="nsew", pady=2)
+        f.rowconfigure(row, weight=1)
+
+    def _add_field(self, parent, row, label, var, browse_cmd=None):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        entry = ttk.Entry(parent, textvariable=var)
+        entry.grid(row=row, column=1, sticky="ew", padx=4)
+        self.inputs.append(entry)
+        if browse_cmd is not None:
+            btn = ttk.Button(parent, text="Browse", command=browse_cmd)
+            btn.grid(row=row, column=2, padx=(0, 4))
+            self.inputs.append(btn)
+
+    def _add_spin(self, parent, row, label, var, lo, hi):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        sp = ttk.Spinbox(parent, from_=lo, to=hi, textvariable=var, width=8)
+        sp.grid(row=row, column=1, sticky="ew", padx=4)
+        self.inputs.append(sp)
+
+    def _add_scale(self, parent, row, label, var, lo, hi, res):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        sc = tk.Scale(parent, from_=lo, to=hi, resolution=res, variable=var,
+                      orient=tk.HORIZONTAL, showvalue=False)
+        sc.grid(row=row, column=1, columnspan=2, sticky="ew", padx=4)
+        self.inputs.append(sc)
+
+    def _build_preview(self):
+        f = self.preview
+        ttk.Label(f, text="Preview").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.preview_label = ttk.Label(f, anchor="center",
+                                       text="Run the mosaic to see a preview here.")
+        self.preview_label.grid(row=1, column=0, sticky="nsew")
+        f.rowconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
+
+    def _browse_file(self, var):
+        path = filedialog.askopenfilename()
+        if path:
+            var.set(path)
+
+    def _browse_dir(self, var):
+        path = filedialog.askdirectory()
+        if path:
+            var.set(path)
+
+    def _browse_save(self, var):
+        path = filedialog.asksaveasfilename(defaultextension=".png")
+        if path:
+            var.set(path)
+
+    def _on_mode_change(self, *_):
+        mode = self.var_mode.get()
+        if mode == "grid":
+            self.frame_grid.grid()
+            self.frame_a.grid_remove()
+            self.frame_forbid.grid_remove()
+        elif mode == "antimosaic":
+            self.frame_grid.grid_remove()
+            self.frame_a.grid()
+            self.frame_forbid.grid()
+        else:
+            self.frame_grid.grid_remove()
+            self.frame_a.grid_remove()
+            self.frame_forbid.grid_remove()
+
+    def _set_running(self, running):
+        state = tk.DISABLED if running else tk.NORMAL
+        for w in self.inputs:
+            w.configure(state=state)
+        if running:
+            self.combo_mode.configure(state=tk.DISABLED)
+            self.btn_run.configure(state=tk.DISABLED)
+            self.btn_stop.configure(state=tk.NORMAL)
+        else:
+            self.combo_mode.configure(state="readonly")
+            self.btn_run.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
+
+    def _run(self):
+        mode = self.var_mode.get() or "strip"
+        f = self.var_f.get().strip()
+        d = self.var_d.get().strip()
+        o = self.var_o.get().strip()
+        n = self.var_n.get().strip()
+
+        missing = list()
+        if not f:
+            missing.append("Input file")
+        if mode != "antimosaic" and not d:
+            missing.append("Source folder")
+        if not o:
+            missing.append("Output file")
+        if not n:
+            missing.append("Number of rows")
+        if missing:
+            messagebox.showerror(
+                "Polyfoto",
+                "Missing required fields:\n  - " + "\n  - ".join(missing))
+            return
+
+        try:
+            n = int(n)
+            if not (1 <= n <= 200):
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror("Polyfoto",
+                                 "Number of rows must be an integer (1-200).")
+            return
+
+        grid_cols = self.var_grid.get().strip()
+        grid_cols = int(grid_cols) if grid_cols else None
+
+        params = {
+            "mode": mode,
+            "f": f,
+            "d": d,
+            "o": o,
+            "n": n,
+            "p": float(self.var_p.get()),
+            "c": float(self.var_c.get()),
+            "s": int(self.var_s.get() or 4),
+            "t": int(self.var_t.get() or 16),
+            "x": self.var_x.get().strip() or "tmp",
+            "grid_cols": grid_cols,
+            "cheat": int(self.var_cheat.get()),
+            "antimosaic": self.var_a.get().strip(),
+            "forbid": int(self.var_forbid.get() or 0),
+        }
+
+        self.cancel_event = threading.Event()
+        self._set_running(True)
+        self._append_log("Starting: mode={} rows={}".format(mode, n))
+        self.worker = threading.Thread(target=self._worker, args=(params,),
+                                       daemon=True)
+        self.worker.start()
+
+    def _stop(self):
+        if self.worker is not None and self.worker.is_alive():
+            self.cancel_event.set()
+            self._append_log("CANCELLING...")
+
+    def _worker(self, params):
+        old_stdout = sys.stdout
+        sys.stdout = StdoutRedirect(self.queue)
+        try:
+            x = params["x"]
+            if not os.path.exists(x):
+                os.makedirs(x)
+
+            mode = params["mode"]
+            if mode == "antimosaic":
+                thumbs = polyfoto.antimosaic_tiles(
+                    params["antimosaic"] or params["f"], x,
+                    params["t"], params["n"])
+                folder_src = x
+            else:
+                thumbs = polyfoto.convert_or_load(
+                    params["d"], x, params["t"],
+                    on_progress=self._on_progress, cancel=self.cancel_event)
+                folder_src = params["d"]
+
+            if self.cancel_event.is_set():
+                self.queue.put(("done", None))
+                return
+
+            if mode == "grid":
+                cnv = polyfoto.build_grid(
+                    params["f"], folder_src, thumbs, params["t"], params["s"],
+                    params["n"], params["grid_cols"], params["c"],
+                    params["forbid"], on_progress=self._on_progress,
+                    cancel=self.cancel_event)
+            else:
+                cnv = polyfoto.build(
+                    params["f"], folder_src, thumbs, params["t"], params["s"],
+                    params["n"], params["p"], params["c"],
+                    params["forbid"], on_progress=self._on_progress,
+                    cancel=self.cancel_event)
+
+            if params["cheat"] > 0:
+                cnv = polyfoto.overlay_cheat(cnv, params["f"], params["cheat"])
+
+            if self.cancel_event.is_set():
+                self.queue.put(("done", None))
+                return
+
+            cv2.imwrite(params["o"], cnv)
+            self.queue.put(("done", params["o"]))
+        except Exception:
+            self.queue.put(("error", traceback.format_exc()))
+        finally:
+            sys.stdout = old_stdout
+
+    def _on_progress(self, status):
+        self.queue.put(("log", status))
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "log":
+                    self._append_log(payload)
+                elif kind == "done":
+                    self._set_running(False)
+                    if payload:
+                        self._append_log("DONE :)")
+                        self._show_preview(payload)
+                    else:
+                        self._append_log("Stopped")
+                elif kind == "error":
+                    self._set_running(False)
+                    self._append_log(payload)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    def _append_log(self, text):
+        self.log.configure(state="normal")
+        self.log.insert(tk.END, str(text).rstrip() + "\n")
+        self.log.see(tk.END)
+        self.log.configure(state="disabled")
+
+    def _show_preview(self, path):
+        im = cv2.imread(path)
+        if im is None:
+            self.preview_label.configure(text="Preview unavailable")
+            return
+        h, w = im.shape[:2]
+        maxw = 420
+        if w > maxw:
+            scale = maxw / float(w)
+            im = cv2.resize(im, (maxw, max(1, int(h * scale))))
+        ok, buf = cv2.imencode(".png", im)
+        if not ok:
+            self.preview_label.configure(text="Preview unavailable")
+            return
+        data = base64.b64encode(buf.tobytes()).decode("ascii")
+        photo = tk.PhotoImage(data=data)
+        self.preview_label.configure(image=photo, text="")
+        self.preview_image = photo
+
+
+def main():
+    app = MosaicApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
