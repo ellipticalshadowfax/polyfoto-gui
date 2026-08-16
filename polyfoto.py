@@ -136,19 +136,35 @@ def convert_or_load(folder_src, folder_tmp, thumbsize, recursive=False,
     return thumbs
 
 
-def antimosaic_tiles(file_in, folder_tmp, thumbsize, row_num):
+def antimosaic_tiles(file_in, folder_tmp, thumbsize, row_num, style="strip"):
+    # Slice a source image into the tile pool for antimosaic mode.
+    # style="strip": one full-width strip per row.
+    # style="grid": a fine matrix of cells so the mosaic gets a visible structure.
     im = to_bgr(imread_s(file_in))
     imh, imw, *_ = im.shape
     rowh = imh / row_num
     u = np.arange(0, imh, rowh)
     v = u + rowh
     thumbs = list()
-    for i, (a, b) in enumerate(zip(map(rint, u), map(rint, v))):
-        strip = im[a:b, :]
-        name = "tile_{:04d}.png".format(i)
-        cv2.imwrite(os.path.join(folder_tmp, name), strip)
-        small = resize_landscape(strip, thumbsize).astype(np.int16)
-        thumbs.append((name, small, i))
+    if style == "grid":
+        col_num = max(1, rint(imw / imh * row_num))
+        colw = imw / col_num
+        for i, (a, b) in enumerate(zip(map(rint, u), map(rint, v))):
+            for j in range(col_num):
+                ca = rint(j * colw)
+                cb = rint((j + 1) * colw)
+                cell = im[a:b, ca:cb]
+                name = "tile_{:04d}_{:04d}.png".format(i, j)
+                cv2.imwrite(os.path.join(folder_tmp, name), cell)
+                small = resize_landscape(cell, thumbsize).astype(np.int16)
+                thumbs.append((name, small, i))
+    else:
+        for i, (a, b) in enumerate(zip(map(rint, u), map(rint, v))):
+            strip = im[a:b, :]
+            name = "tile_{:04d}.png".format(i)
+            cv2.imwrite(os.path.join(folder_tmp, name), strip)
+            small = resize_landscape(strip, thumbsize).astype(np.int16)
+            thumbs.append((name, small, i))
     return thumbs
 
 
@@ -181,7 +197,8 @@ def tonal_range(file_in, thumbs, thumbsize, row_num):
 
 def build(file_in, folder_src, thumbs, thumbsize,
           rescale, row_num, row_prop, consume,
-          forbid_reconstruction=0, on_progress=None, cancel=None):
+          forbid_reconstruction=0, on_progress=None, cancel=None,
+          cache=True, autotune=False):
     cnv = to_bgr(imread_s(file_in))
     cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
     cnvh, cnvw, *_ = cnv.shape
@@ -194,6 +211,7 @@ def build(file_in, folder_src, thumbs, thumbsize,
     len_slices = len(u)
     len_thumbs = len(thumbs)
     thumbs_copy = thumbs.copy()
+    resized = dict()
 
     f = sort_closure(row_prop, row_num)
     for rowi, (orig_row, (ha, hb)) in enumerate(sorted(slices, key=f)):
@@ -247,11 +265,20 @@ def build(file_in, folder_src, thumbs, thumbsize,
 
             path_src = os.path.join(folder_src, name)
 
-            im = imread_s(path_src)
-            im = resize_landscape(im, row.shape[0])
+            # cache full-res tiles at the current row height so rebuilds avoid re-decoding
+            im = resized.get((path_src, row.shape[0])) if cache else None
+            if im is None:
+                im = resize_landscape(imread_s(path_src), row.shape[0])
+                if cache:
+                    resized[(path_src, row.shape[0])] = im
 
             xb = int(xa + im.shape[1])
             prt = cnv[ha:hb, xa:xb]
+            # autotune: scale the tile's brightness to match the region it fills
+            if autotune and prt.size and im.size:
+                scale = float(prt.mean()) / float(im.mean())
+                if np.isfinite(scale):
+                    im = np.clip(im * scale, 0, 255).astype(np.uint8)
             cnv[ha:hb, xa:xb] = im[:, :prt.shape[1]]
             widths.append(prt.shape[1])
             placed += 1
@@ -275,21 +302,23 @@ def build(file_in, folder_src, thumbs, thumbsize,
 
 
 def build_grid(file_in, folder_src, thumbs, thumbsize,
-               rescale, row_num, col_num, consume,
-               forbid_reconstruction=0, on_progress=None, cancel=None):
+               rescale, row_num, grid_cols, consume,
+               forbid_reconstruction=0, on_progress=None, cancel=None,
+               cache=True, autotune=False):
     cnv = to_bgr(imread_s(file_in))
     cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
     cnvh, cnvw, *_ = cnv.shape
 
-    if col_num is None:
-        col_num = max(1, rint(cnvw / cnvh * row_num))
+    if grid_cols is None:
+        grid_cols = max(1, rint(cnvw / cnvh * row_num))
 
     cellh = cnvh / row_num
-    cellw = cnvw / col_num
+    cellw = cnvw / grid_cols
 
     len_thumbs = len(thumbs)
     thumbs_copy = thumbs.copy()
-    total = row_num * col_num
+    resized = dict()
+    total = row_num * grid_cols
     done = 0
 
     for r in range(row_num):
@@ -303,7 +332,7 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
 
         ha = rint(r * cellh)
         hb = rint((r + 1) * cellh)
-        for c in range(col_num):
+        for c in range(grid_cols):
             xa = rint(c * cellw)
             xb = rint((c + 1) * cellw)
             cell = cnv[ha:hb, xa:xb]
@@ -337,18 +366,28 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
             if not thumbs:
                 thumbs = thumbs_copy.copy()
 
-            full = imread_s(os.path.join(folder_src, name))
-            full = resize_landscape(full, hb - ha)
+            path_src = os.path.join(folder_src, name)
+            # cache full-res tiles at the current cell height to speed up rebuilds
+            full = resized.get((path_src, hb - ha)) if cache else None
+            if full is None:
+                full = resize_landscape(imread_s(path_src), hb - ha)
+                if cache:
+                    resized[(path_src, hb - ha)] = full
             cw = xb - xa
             if full.shape[1] > cw:
                 xoff = (full.shape[1] - cw) // 2
                 full = full[:, xoff:xoff + cw]
             elif full.shape[1] < cw:
                 full = cv2.resize(full, (cw, hb - ha))
+            # autotune: scale the tile's brightness to match the cell it fills
+            if autotune and full.size and cell.size:
+                scale = float(cell.mean()) / float(full.mean())
+                if np.isfinite(scale):
+                    full = np.clip(full * scale, 0, 255).astype(np.uint8)
             cnv[ha:hb, xa:xb] = full
             done += 1
 
-            msg = f"{c + 1} / {col_num} cells, " + \
+            msg = f"{c + 1} / {grid_cols} cells, " + \
                   f"{r + 1} / {row_num} rows".ljust(40)
             if on_progress is not None:
                 on_progress(msg)
@@ -394,6 +433,13 @@ if __name__ == "__main__":
          "Min distance for forbid-reconstruction"),
         ("--cheat", "?", 0, int, "Cheat overlay percentage (0-100)"),
         ("--grid-cols", "?", None, int, "Grid columns (auto if omitted)"),
+        ("--antimosaic-style", "?", "strip", str,
+         "Antimosaic tile style: strip or grid"),
+        ("--scramble", None, None, None,
+         "Scramble antimosaic output by forbidding reconstruction",
+         "store_true"),
+        ("--autotune", None, None, None,
+         "Auto-tune tile brightness to match the target", "store_true"),
         ("--recursive", None, None, None,
          "Include subfolders of the source folder", "store_true"),
         ("--version", None, None, None, "Show version and exit", "store_true"),
@@ -439,8 +485,11 @@ if __name__ == "__main__":
     # make thumbnails
     print("CONVERTING / LOADING")
     if mode == "antimosaic":
+        # scramble: force forbid-reconstruction so tiles are visibly rearranged
+        forbid = forbid or 4 if args.scramble else forbid
         thumbs = antimosaic_tiles(
-            args.antimosaic or args.f, args.x, args.t, args.n
+            args.antimosaic or args.f, args.x, args.t, args.n,
+            style=args.antimosaic_style
         )
         folder_src = args.x
     else:
@@ -453,12 +502,12 @@ if __name__ == "__main__":
     if mode == "grid":
         cnv = build_grid(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
-            args.grid_cols, args.c, forbid
+            args.grid_cols, args.c, forbid, autotune=args.autotune
         )
     else:
         cnv = build(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
-            args.p, args.c, forbid
+            args.p, args.c, forbid, autotune=args.autotune
         )
 
     # overlay cheat

@@ -10,14 +10,23 @@ Create image mosaics.
 
 ## New in 0.4.0
 
-- **Antimosaic mode** (`--mode antimosaic`): slice a single image into row
-  strips and use those as the tile pool for a self-mosaic.
+- **Antimosaic mode** (`--mode antimosaic`): slice a single image into tiles and
+  use those as the tile pool for a self-mosaic. Tiles can be full-width row
+  strips (`--antimosaic-style strip`) or a fine grid of cells
+  (`--antimosaic-style grid`).
+- **Scramble** (`--scramble`): in antimosaic mode, force forbid-reconstruction
+  so the tiles are visibly rearranged instead of reconstructing the source.
+- **Auto-tune brightness** (`--autotune`): scale each tile's brightness to
+  match the target region it fills, so the mosaic tracks the target's tonal
+  range. Applies to all modes.
 - **Grid mode** (`--mode grid`): classic equal-rectangle tile matrix instead of
   variable-width strip rows.
 - **Cheat overlay** (`--cheat N`): blend the finished mosaic with the original
   target image for a subtle "cheat" effect.
 - **Forbid reconstruction** (`--forbid-reconstruction N`): in antimosaic mode,
   skip tiles whose origin row is closer than `N` rows to the current target row.
+- **Recursive folders** (`--recursive`): include subfolders of the source
+  folder when building the tile pool.
 - **Graphical interface**: a Tkinter GUI (`python polyfoto.py --gui` or
   `python polyfoto_gui.py`) with a mode selector, all options, Stop button,
   progress log, and output preview.
@@ -64,6 +73,15 @@ python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic -a other.p
 
 # antimosaic with forbid-reconstruction and a 30% cheat overlay
 python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --forbid-reconstruction 4 --cheat 30
+
+# grid-style antimosaic from a different source image
+python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --antimosaic-style grid -a other.png
+
+# antimosaic scrambled for a creative effect
+python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --scramble
+
+# auto-tune tile brightness so the mosaic tracks the target's tonal range
+python polyfoto.py -f input.png -d sources -o output.png -n 16 --autotune
 ```
 
 ### GUI Usage
@@ -93,9 +111,17 @@ to cancel a long run; the progress log and preview update live.
   image. Only used in antimosaic mode.
 - `--forbid-reconstruction` : Minimum row distance for forbid-reconstruction.
   Only used in antimosaic mode.
+- `--antimosaic-style` : Antimosaic tile shape. One of `strip` (full-width row
+  strips) or `grid` (fine grid of cells). Default `strip`. Only used in
+  antimosaic mode.
+- `--scramble` : In antimosaic mode, force forbid-reconstruction so tiles are
+  visibly rearranged instead of reconstructing the source.
+- `--autotune` : Scale each tile's brightness to match the target region it
+  fills. Applies to all modes.
 - `--cheat` : Cheat overlay percentage (0-100). `0` disables the overlay.
 - `--grid-cols` : Grid columns for grid mode. Auto-derived from the aspect
   ratio if omitted.
+- `--recursive` : Include subfolders of the source folder.
 - `-p` : Proportional center of construction. 0 being the top of the canvas, 1
   being the bottom.
 - `-c` : Proportional chance to consume image. 0 means no image is consumed, 1 each image always consumed

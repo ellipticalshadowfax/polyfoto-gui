@@ -33,6 +33,7 @@ class MosaicApp(tk.Tk):
         super().__init__()
         self.title("Polyfoto {}".format(polyfoto.__version__))
         self.minsize(900, 700)
+        self._hide_hidden_files()
         self.queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.worker = None
@@ -43,6 +44,21 @@ class MosaicApp(tk.Tk):
         self.var_mode.trace("w", self._on_mode_change)
         self._on_mode_change()
         self.after(100, self._poll_queue)
+
+    def _hide_hidden_files(self):
+        # Tk's file dialogs here reject -showhidden, so hide dotfiles via the
+        # dialog's own showHiddenVar/btn switches instead.
+        try:
+            tklib = str(self.tk.call("set", "tk_library"))
+        except tk.TclError:
+            return
+        for f in ("tkfbox.tcl", "choosedir.tcl"):
+            try:
+                self.tk.call("source", tklib + "/" + f)
+            except tk.TclError:
+                pass
+        for var, val in (("showHiddenVar", 0), ("showHiddenBtn", 1)):
+            self.tk.call("set", "::tk::dialog::file::" + var, val)
 
     def _build_layout(self):
         pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
@@ -98,6 +114,20 @@ class MosaicApp(tk.Tk):
         self._add_scale(f, row, "Consume", self.var_c, 0.0, 1.0, 0.01)
         row += 1
 
+        self.var_cache = tk.BooleanVar(value=True)
+        # keep full-res tiles in memory between placements to speed up rebuilds
+        ttk.Checkbutton(f, text="Cache images (faster rebuilds)",
+                        variable=self.var_cache).grid(
+            row=row, column=1, sticky="w", padx=4)
+        row += 1
+
+        self.var_autotune = tk.BooleanVar(value=False)
+        # scale each tile's brightness to match the target region it fills
+        ttk.Checkbutton(f, text="Auto-tune brightness",
+                        variable=self.var_autotune).grid(
+            row=row, column=1, sticky="w", padx=4)
+        row += 1
+
         self.var_s = tk.StringVar(value="4")
         self._add_spin(f, row, "Rescale", self.var_s, 1, 32)
         row += 1
@@ -145,6 +175,27 @@ class MosaicApp(tk.Tk):
                                 textvariable=self.var_forbid, width=8)
         sp_forbid.grid(row=0, column=1, sticky="ew", padx=4)
         self.inputs.append(sp_forbid)
+        row += 1
+
+        self.var_astyle = tk.StringVar(value="strip")
+        # antimosaic tile shape: strip (full-width rows) or grid (cell matrix)
+        self.frame_astyle = ttk.Frame(f)
+        self.frame_astyle.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_astyle, text="Anti style").grid(row=0, column=0, sticky="w")
+        combo_astyle = ttk.Combobox(self.frame_astyle, state="readonly",
+                                    textvariable=self.var_astyle,
+                                    values=("strip", "grid"), width=8)
+        combo_astyle.grid(row=0, column=1, sticky="ew", padx=4)
+        self.inputs.append(combo_astyle)
+        row += 1
+
+        self.var_scramble = tk.BooleanVar(value=False)
+        # force forbid-reconstruction in antimosaic mode for a visible scramble
+        self.frame_scramble = ttk.Frame(f)
+        self.frame_scramble.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Checkbutton(self.frame_scramble, text="Scramble",
+                        variable=self.var_scramble).grid(
+            row=0, column=1, sticky="w", padx=4)
         row += 1
 
         row += 1
@@ -221,10 +272,14 @@ class MosaicApp(tk.Tk):
             self.frame_grid.grid_remove()
             self.frame_a.grid()
             self.frame_forbid.grid()
+            self.frame_astyle.grid()
+            self.frame_scramble.grid()
         else:
             self.frame_grid.grid_remove()
             self.frame_a.grid_remove()
             self.frame_forbid.grid_remove()
+            self.frame_astyle.grid_remove()
+            self.frame_scramble.grid_remove()
 
     def _set_running(self, running):
         state = tk.DISABLED if running else tk.NORMAL
@@ -285,10 +340,14 @@ class MosaicApp(tk.Tk):
             "t": int(self.var_t.get() or 16),
             "x": self.var_x.get().strip() or "tmp",
             "recursive": bool(self.var_recursive.get()),
+            "cache": bool(self.var_cache.get()),
+            "autotune": bool(self.var_autotune.get()),
             "grid_cols": grid_cols,
             "cheat": int(self.var_cheat.get()),
             "antimosaic": self.var_a.get().strip(),
             "forbid": int(self.var_forbid.get() or 0),
+            "astyle": self.var_astyle.get(),
+            "scramble": bool(self.var_scramble.get()),
         }
 
         self.cancel_event = threading.Event()
@@ -312,10 +371,14 @@ class MosaicApp(tk.Tk):
                 os.makedirs(x)
 
             mode = params["mode"]
+            forbid = params["forbid"]
             if mode == "antimosaic":
+                # scramble: use a default forbid distance when none is set
+                if params["scramble"] and not forbid:
+                    forbid = 4
                 thumbs = polyfoto.antimosaic_tiles(
                     params["antimosaic"] or params["f"], x,
-                    params["t"], params["n"])
+                    params["t"], params["n"], style=params["astyle"])
                 folder_src = x
             else:
                 thumbs = polyfoto.convert_or_load(
@@ -329,7 +392,8 @@ class MosaicApp(tk.Tk):
 
             tr = polyfoto.tonal_range(params["f"], thumbs, params["t"],
                                       params["n"])
-            if tr is not None:
+            # autotune compensates for tonal mismatch, so skip the warning then
+            if tr is not None and not params["autotune"]:
                 lib_min, lib_max, tgt_min, tgt_max = tr
                 msgs = list()
                 if tgt_min < lib_min - 12:
@@ -356,15 +420,17 @@ class MosaicApp(tk.Tk):
             if mode == "grid":
                 cnv = polyfoto.build_grid(
                     params["f"], folder_src, thumbs, params["t"], params["s"],
-                    params["n"], params["grid_cols"], params["c"],
-                    params["forbid"], on_progress=self._on_progress,
-                    cancel=self.cancel_event)
+                    params["n"], params["grid_cols"], params["c"], forbid,
+                    on_progress=self._on_progress,
+                    cancel=self.cancel_event, cache=params["cache"],
+                    autotune=params["autotune"])
             else:
                 cnv = polyfoto.build(
                     params["f"], folder_src, thumbs, params["t"], params["s"],
-                    params["n"], params["p"], params["c"],
-                    params["forbid"], on_progress=self._on_progress,
-                    cancel=self.cancel_event)
+                    params["n"], params["p"], params["c"], forbid,
+                    on_progress=self._on_progress,
+                    cancel=self.cancel_event, cache=params["cache"],
+                    autotune=params["autotune"])
 
             if params["cheat"] > 0:
                 cnv = polyfoto.overlay_cheat(cnv, params["f"], params["cheat"])
