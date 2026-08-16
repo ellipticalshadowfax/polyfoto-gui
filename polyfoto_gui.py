@@ -75,6 +75,12 @@ class MosaicApp(tk.Tk):
                         lambda: self._browse_dir(self.var_d))
         row += 1
 
+        self.var_recursive = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Recursive (include subfolders)",
+                        variable=self.var_recursive).grid(
+            row=row, column=1, sticky="w", padx=4)
+        row += 1
+
         self.var_o = tk.StringVar()
         self._add_field(f, row, "Output file", self.var_o,
                         lambda: self._browse_save(self.var_o))
@@ -88,7 +94,7 @@ class MosaicApp(tk.Tk):
         self._add_scale(f, row, "Center prop", self.var_p, 0.0, 1.0, 0.01)
         row += 1
 
-        self.var_c = tk.DoubleVar(value=1.0)
+        self.var_c = tk.DoubleVar(value=0.0)
         self._add_scale(f, row, "Consume", self.var_c, 0.0, 1.0, 0.01)
         row += 1
 
@@ -278,6 +284,7 @@ class MosaicApp(tk.Tk):
             "s": int(self.var_s.get() or 4),
             "t": int(self.var_t.get() or 16),
             "x": self.var_x.get().strip() or "tmp",
+            "recursive": bool(self.var_recursive.get()),
             "grid_cols": grid_cols,
             "cheat": int(self.var_cheat.get()),
             "antimosaic": self.var_a.get().strip(),
@@ -312,13 +319,39 @@ class MosaicApp(tk.Tk):
                 folder_src = x
             else:
                 thumbs = polyfoto.convert_or_load(
-                    params["d"], x, params["t"],
+                    params["d"], x, params["t"], params["recursive"],
                     on_progress=self._on_progress, cancel=self.cancel_event)
                 folder_src = params["d"]
 
             if self.cancel_event.is_set():
                 self.queue.put(("done", None))
                 return
+
+            tr = polyfoto.tonal_range(params["f"], thumbs, params["t"],
+                                      params["n"])
+            if tr is not None:
+                lib_min, lib_max, tgt_min, tgt_max = tr
+                msgs = list()
+                if tgt_min < lib_min - 12:
+                    msgs.append(
+                        "the target has areas darker than every source image "
+                        "({:.0f} vs darkest source {:.0f})".format(
+                            tgt_min, lib_min))
+                if tgt_max > lib_max + 12:
+                    msgs.append(
+                        "the target has areas brighter than every source "
+                        "image ({:.0f} vs brightest source {:.0f})".format(
+                            tgt_max, lib_max))
+                if lib_max - lib_min < 50:
+                    msgs.append(
+                        "all source images are similar in brightness "
+                        "(range only {:.0f}-{:.0f})".format(lib_min, lib_max))
+                if msgs:
+                    text = ("Source library tonal range may be too low "
+                            "for this target:\n\n  - " + "\n  - ".join(msgs) +
+                            "\n\nThe result may look flat or washed out. "
+                            "Try adding darker or brighter source images.")
+                    self.queue.put(("warn", text))
 
             if mode == "grid":
                 cnv = polyfoto.build_grid(
@@ -366,6 +399,8 @@ class MosaicApp(tk.Tk):
                 elif kind == "error":
                     self._set_running(False)
                     self._append_log(payload)
+                elif kind == "warn":
+                    messagebox.showwarning("Polyfoto", payload)
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
