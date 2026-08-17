@@ -3,9 +3,12 @@ __license__ = "MIT"
 __version__ = "0.4.0"
 __email__ = "shane.drabing@gmail.com"
 
+import concurrent.futures
+import math
 import os
 import random
 import sys
+import threading
 
 import cv2
 import numpy as np
@@ -107,8 +110,8 @@ def convert_or_load(folder_src, folder_tmp, thumbsize, recursive=False,
             else:
                 print(msg, end="\r")
 
-        path_src = os.path.realpath(os.path.join(folder_src, name))
-        path_tmp = os.path.realpath(os.path.join(folder_tmp, name))
+        path_src = os.path.join(folder_src, name)
+        path_tmp = os.path.join(folder_tmp, name)
 
         try:
             if os.path.exists(path_tmp):
@@ -168,6 +171,20 @@ def antimosaic_tiles(file_in, folder_tmp, thumbsize, row_num, style="strip"):
     return thumbs
 
 
+def recommend_resolution(view_dist_ft, size_w_in, size_h_in,
+                         acuity_arcmin=1.0):
+    # Recommend a seamless mosaic resolution for a large-format print.
+    # The eye resolves about 1 arcminute (20/20), so a feature smaller than
+    # s = D * tan(1/60 deg) at viewing distance D is indistinguishable.
+    # Make every printed tile that size or smaller so seams stay invisible
+    # until the viewer gets closer than the given distance.
+    d_in = view_dist_ft * 12.0
+    s = d_in * math.tan(math.radians(acuity_arcmin / 60.0))
+    rows = max(1, math.ceil(size_h_in / s))
+    cols = max(1, math.ceil(size_w_in / s))
+    return s, rows, cols
+
+
 def tonal_range(file_in, thumbs, thumbsize, row_num):
     widths = [im.shape[1] for _, im, *rest in thumbs
               if len(im.shape) == 3 and im.shape[2] == 3]
@@ -195,10 +212,85 @@ def tonal_range(file_in, thumbs, thumbsize, row_num):
     return min(lib), max(lib), min(means), max(means)
 
 
+def _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy, folder_src,
+               thumbsize, forbid_reconstruction, autotune, cache, consume,
+               cancel, resized, on_placement=None):
+    xa = 0
+    row = cnv[ha:hb, :]
+    tmp = resize_landscape(row, thumbsize)
+    ratio = tmp.shape[1] / row.shape[1]
+    placed = 0
+    widths = list()
+
+    while xa < row.shape[1]:
+        if cancel is not None and cancel.is_set():
+            return None
+        xx = rint(xa * ratio)
+        if xx >= tmp.shape[1]:
+            break
+
+        compare = list()
+        for key in thumbs:
+            name, im, *rest = key
+            origin = rest[0] if rest else None
+            # sanity checking
+            if len(im.shape) != 3 or im.shape[2] != 3:
+                continue
+            prt = tmp[:, xx:xx + im.shape[1]]
+            if prt.shape[1] == 0:
+                continue
+            diff = abs(prt - im[:, :prt.shape[1]])
+            metric = sum(cv2.sumElems(diff)) / prt.size
+            if origin is not None and forbid_reconstruction > 0:
+                if abs(origin - orig_row) < forbid_reconstruction:
+                    metric += 1e18
+            compare.append((metric, key))
+
+        _, key = min(compare)
+        name, im, *rest = key
+
+        # chance to consume
+        if consume and random.random() < consume:
+            thumbs.remove(key)
+
+        # cycle thumbnails
+        if not thumbs:
+            thumbs = thumbs_copy.copy()
+
+        path_src = os.path.join(folder_src, name)
+
+        # cache full-res tiles at the current row height so rebuilds avoid re-decoding
+        im = resized.get((path_src, row.shape[0])) if cache else None
+        if im is None:
+            im = resize_landscape(imread_s(path_src), row.shape[0])
+            if cache:
+                resized[(path_src, row.shape[0])] = im
+
+        xb = int(xa + im.shape[1])
+        prt = cnv[ha:hb, xa:xb]
+        # autotune: scale the tile's brightness to match the region it fills
+        if autotune and prt.size and im.size:
+            denom = float(im.mean())
+            if denom:
+                scale = float(prt.mean()) / denom
+                if np.isfinite(scale):
+                    im = np.clip(im * scale, 0, 255).astype(np.uint8)
+        cnv[ha:hb, xa:xb] = im[:, :prt.shape[1]]
+        widths.append(prt.shape[1])
+        placed += 1
+        xa = xb
+
+        if on_placement is not None:
+            avg = sum(widths) / len(widths)
+            n = placed + max(0, rint((row.shape[1] - xa) / avg))
+            on_placement(placed, n)
+    return placed
+
+
 def build(file_in, folder_src, thumbs, thumbsize,
           rescale, row_num, row_prop, consume,
           forbid_reconstruction=0, on_progress=None, cancel=None,
-          cache=True, autotune=False):
+          cache=True, autotune=False, workers=None):
     cnv = to_bgr(imread_s(file_in))
     cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
     cnvh, cnvw, *_ = cnv.shape
@@ -209,12 +301,48 @@ def build(file_in, folder_src, thumbs, thumbsize,
     slices = enumerate(zip(map(rint, u), map(rint, v)))
 
     len_slices = len(u)
-    len_thumbs = len(thumbs)
     thumbs_copy = thumbs.copy()
     resized = dict()
 
     f = sort_closure(row_prop, row_num)
-    for rowi, (orig_row, (ha, hb)) in enumerate(sorted(slices, key=f)):
+    ordered = sorted(slices, key=f)
+
+    if workers is None:
+        workers = max(1, min(row_num, os.cpu_count() or 1)) if not consume else 1
+
+    if workers > 1 and not consume:
+        rows = [(orig_row, ha, hb) for _, (orig_row, (ha, hb)) in enumerate(ordered)]
+        total = len(rows)
+        done = 0
+        step = max(1, total // 20)
+        lock = threading.Lock()
+
+        def report_row(placed):
+            nonlocal done
+            with lock:
+                done += 1
+                d = done
+            if d % step == 0 or d == total:
+                msg = f"{d} / {total} rows".ljust(40)
+                if on_progress is not None:
+                    on_progress(msg)
+                else:
+                    print(msg, end="\r")
+
+        def work_row(row):
+            if cancel is not None and cancel.is_set():
+                return
+            orig_row, ha, hb = row
+            placed = _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy,
+                                folder_src, thumbsize, forbid_reconstruction,
+                                autotune, cache, consume, cancel, resized)
+            if placed is None:
+                return
+            report_row(placed)
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers) as ex:
+            list(ex.map(work_row, rows))
         if cancel is not None and cancel.is_set():
             msg = "CANCELLED"
             if on_progress is not None:
@@ -222,76 +350,28 @@ def build(file_in, folder_src, thumbs, thumbsize,
             else:
                 print(msg.ljust(30))
             return cnv
+    else:
+        for rowi, (orig_row, (ha, hb)) in enumerate(ordered):
+            if cancel is not None and cancel.is_set():
+                msg = "CANCELLED"
+                if on_progress is not None:
+                    on_progress(msg)
+                else:
+                    print(msg.ljust(30))
+                return cnv
 
-        xa = 0
-        row = cnv[ha:hb, :]
-        tmp = resize_landscape(row, thumbsize)
-        ratio = tmp.shape[1] / row.shape[1]
-        placed = 0
-        widths = list()
+            def on_placement(placed, n):
+                msg = f"{placed} / {n} images, " + \
+                      f"{rowi + 1} / {len_slices} rows".ljust(40)
+                if on_progress is not None:
+                    on_progress(msg)
+                else:
+                    print(msg, end="\r")
 
-        while xa < row.shape[1]:
-            xx = rint(xa * ratio)
-            if xx >= tmp.shape[1]:
-                break
-
-            compare = list()
-            for key in thumbs:
-                name, im, *rest = key
-                origin = rest[0] if rest else None
-                # sanity checking
-                if len(im.shape) != 3 or im.shape[2] != 3:
-                    continue
-                prt = tmp[:, xx:xx + im.shape[1]]
-                if prt.shape[1] == 0:
-                    continue
-                diff = abs(prt - im[:, :prt.shape[1]])
-                metric = sum(cv2.sumElems(diff)) / prt.size
-                if origin is not None and forbid_reconstruction > 0:
-                    if abs(origin - orig_row) < forbid_reconstruction:
-                        metric += 1e18
-                compare.append((metric, key))
-
-            _, key = min(compare)
-            name, im, *rest = key
-            
-            # chance to consume
-            if random.random() < consume:
-                thumbs.remove(key)
-
-            # cycle thumbnails
-            if not thumbs:
-                thumbs = thumbs_copy.copy()
-
-            path_src = os.path.join(folder_src, name)
-
-            # cache full-res tiles at the current row height so rebuilds avoid re-decoding
-            im = resized.get((path_src, row.shape[0])) if cache else None
-            if im is None:
-                im = resize_landscape(imread_s(path_src), row.shape[0])
-                if cache:
-                    resized[(path_src, row.shape[0])] = im
-
-            xb = int(xa + im.shape[1])
-            prt = cnv[ha:hb, xa:xb]
-            # autotune: scale the tile's brightness to match the region it fills
-            if autotune and prt.size and im.size:
-                scale = float(prt.mean()) / float(im.mean())
-                if np.isfinite(scale):
-                    im = np.clip(im * scale, 0, 255).astype(np.uint8)
-            cnv[ha:hb, xa:xb] = im[:, :prt.shape[1]]
-            widths.append(prt.shape[1])
-            placed += 1
-            xa = xb
-
-            avg = sum(widths) / len(widths)
-            n = placed + max(0, rint((row.shape[1] - xa) / avg))
-            msg = f"{placed} / {n} images, " + \
-                  f"{rowi + 1} / {len_slices} rows".ljust(40)
-            if on_progress is not None:
-                on_progress(msg)
-            else:
-                print(msg, end="\r")
+            _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy,
+                       folder_src, thumbsize, forbid_reconstruction,
+                       autotune, cache, consume, cancel, resized,
+                       on_placement=on_placement)
 
     msg = f"{len_slices} / {len_slices} rows".ljust(40)
     if on_progress is not None:
@@ -301,10 +381,66 @@ def build(file_in, folder_src, thumbs, thumbsize,
     return cnv
 
 
+def _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs, thumbs_copy,
+                     folder_src, thumbsize, forbid_reconstruction, autotune,
+                     cache, consume, cancel, resized):
+    cell = cnv[ha:hb, xa:xb]
+
+    tmp = resize_landscape(cell, thumbsize)
+    compare = list()
+    for key in thumbs:
+        name, im, *rest = key
+        origin = rest[0] if rest else None
+        # sanity checking
+        if len(im.shape) != 3 or im.shape[2] != 3:
+            continue
+        prt = tmp[:, :im.shape[1]]
+        if prt.shape[1] == 0:
+            continue
+        diff = abs(prt - im[:, :prt.shape[1]])
+        metric = sum(cv2.sumElems(diff)) / prt.size
+        if origin is not None and forbid_reconstruction > 0:
+            if abs(origin - r) < forbid_reconstruction:
+                metric += 1e18
+        compare.append((metric, key))
+
+    _, key = min(compare)
+    name, im, *rest = key
+
+    # chance to consume
+    if consume and random.random() < consume:
+        thumbs.remove(key)
+
+    # cycle thumbnails
+    if not thumbs:
+        thumbs = thumbs_copy.copy()
+
+    path_src = os.path.join(folder_src, name)
+    # cache full-res tiles at the current cell height to speed up rebuilds
+    full = resized.get((path_src, hb - ha)) if cache else None
+    if full is None:
+        full = resize_landscape(imread_s(path_src), hb - ha)
+        if cache:
+            resized[(path_src, hb - ha)] = full
+    cw = xb - xa
+    if full.shape[1] > cw:
+        xoff = (full.shape[1] - cw) // 2
+        full = full[:, xoff:xoff + cw]
+    elif full.shape[1] < cw:
+        full = cv2.resize(full, (cw, hb - ha))
+    # autotune: scale the tile's brightness to match the cell it fills
+    if autotune and full.size and cell.size:
+        scale = float(cell.mean()) / float(full.mean())
+        if np.isfinite(scale):
+            full = np.clip(full * scale, 0, 255).astype(np.uint8)
+    cnv[ha:hb, xa:xb] = full
+    return True
+
+
 def build_grid(file_in, folder_src, thumbs, thumbsize,
                rescale, row_num, grid_cols, consume,
                forbid_reconstruction=0, on_progress=None, cancel=None,
-               cache=True, autotune=False):
+               cache=True, autotune=False, workers=None, parallel=None):
     cnv = to_bgr(imread_s(file_in))
     cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
     cnvh, cnvw, *_ = cnv.shape
@@ -315,13 +451,65 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
     cellh = cnvh / row_num
     cellw = cnvw / grid_cols
 
-    len_thumbs = len(thumbs)
     thumbs_copy = thumbs.copy()
     resized = dict()
     total = row_num * grid_cols
     done = 0
+    if workers is None:
+        workers = max(1, os.cpu_count() or 1) if not consume else 1
+    if parallel is None:
+        parallel = "cell" if total <= 50000 else "row"
 
-    for r in range(row_num):
+    if workers > 1 and not consume:
+        step = max(1, total // 20)
+        lock = threading.Lock()
+
+        def report_cell():
+            nonlocal done
+            with lock:
+                done += 1
+                d = done
+            if d % step == 0 or d == total:
+                msg = f"{d} / {total} cells".ljust(40)
+                if on_progress is not None:
+                    on_progress(msg)
+                else:
+                    print(msg, end="\r")
+
+        def work_cell(task):
+            if cancel is not None and cancel.is_set():
+                return
+            r, ha, hb, c, xa, xb = task
+            _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs, thumbs_copy,
+                             folder_src, thumbsize, forbid_reconstruction,
+                             autotune, cache, consume, cancel, resized)
+            report_cell()
+
+        def work_row(r):
+            ha = rint(r * cellh)
+            hb = rint((r + 1) * cellh)
+            for c in range(grid_cols):
+                if cancel is not None and cancel.is_set():
+                    return
+                xa = rint(c * cellw)
+                xb = rint((c + 1) * cellw)
+                _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs,
+                                 thumbs_copy, folder_src, thumbsize,
+                                 forbid_reconstruction, autotune, cache,
+                                 consume, cancel, resized)
+                report_cell()
+
+        if parallel == "cell":
+            tasks = [(r, rint(r * cellh), rint((r + 1) * cellh), c,
+                      rint(c * cellw), rint((c + 1) * cellw))
+                     for r in range(row_num) for c in range(grid_cols)]
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(workers, len(tasks))) as ex:
+                list(ex.map(work_cell, tasks))
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(workers, row_num)) as ex:
+                list(ex.map(work_row, range(row_num)))
         if cancel is not None and cancel.is_set():
             msg = "CANCELLED"
             if on_progress is not None:
@@ -329,70 +517,33 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
             else:
                 print(msg.ljust(30))
             return cnv
+    else:
+        for r in range(row_num):
+            if cancel is not None and cancel.is_set():
+                msg = "CANCELLED"
+                if on_progress is not None:
+                    on_progress(msg)
+                else:
+                    print(msg.ljust(30))
+                return cnv
 
-        ha = rint(r * cellh)
-        hb = rint((r + 1) * cellh)
-        for c in range(grid_cols):
-            xa = rint(c * cellw)
-            xb = rint((c + 1) * cellw)
-            cell = cnv[ha:hb, xa:xb]
+            ha = rint(r * cellh)
+            hb = rint((r + 1) * cellh)
+            for c in range(grid_cols):
+                xa = rint(c * cellw)
+                xb = rint((c + 1) * cellw)
+                _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs,
+                                 thumbs_copy, folder_src, thumbsize,
+                                 forbid_reconstruction, autotune, cache,
+                                 consume, cancel, resized)
+                done += 1
 
-            tmp = resize_landscape(cell, thumbsize)
-            compare = list()
-            for key in thumbs:
-                name, im, *rest = key
-                origin = rest[0] if rest else None
-                # sanity checking
-                if len(im.shape) != 3 or im.shape[2] != 3:
-                    continue
-                prt = tmp[:, :im.shape[1]]
-                if prt.shape[1] == 0:
-                    continue
-                diff = abs(prt - im[:, :prt.shape[1]])
-                metric = sum(cv2.sumElems(diff)) / prt.size
-                if origin is not None and forbid_reconstruction > 0:
-                    if abs(origin - r) < forbid_reconstruction:
-                        metric += 1e18
-                compare.append((metric, key))
-
-            _, key = min(compare)
-            name, im, *rest = key
-
-            # chance to consume
-            if random.random() < consume:
-                thumbs.remove(key)
-
-            # cycle thumbnails
-            if not thumbs:
-                thumbs = thumbs_copy.copy()
-
-            path_src = os.path.join(folder_src, name)
-            # cache full-res tiles at the current cell height to speed up rebuilds
-            full = resized.get((path_src, hb - ha)) if cache else None
-            if full is None:
-                full = resize_landscape(imread_s(path_src), hb - ha)
-                if cache:
-                    resized[(path_src, hb - ha)] = full
-            cw = xb - xa
-            if full.shape[1] > cw:
-                xoff = (full.shape[1] - cw) // 2
-                full = full[:, xoff:xoff + cw]
-            elif full.shape[1] < cw:
-                full = cv2.resize(full, (cw, hb - ha))
-            # autotune: scale the tile's brightness to match the cell it fills
-            if autotune and full.size and cell.size:
-                scale = float(cell.mean()) / float(full.mean())
-                if np.isfinite(scale):
-                    full = np.clip(full * scale, 0, 255).astype(np.uint8)
-            cnv[ha:hb, xa:xb] = full
-            done += 1
-
-            msg = f"{c + 1} / {grid_cols} cells, " + \
-                  f"{r + 1} / {row_num} rows".ljust(40)
-            if on_progress is not None:
-                on_progress(msg)
-            elif done % 10 == 0 or done == total:
-                print(msg, end="\r")
+                msg = f"{c + 1} / {grid_cols} cells, " + \
+                      f"{r + 1} / {row_num} rows".ljust(40)
+                if on_progress is not None:
+                    on_progress(msg)
+                elif done % 10 == 0 or done == total:
+                    print(msg, end="\r")
 
     if on_progress is None:
         print(f"{row_num} / {row_num} rows".ljust(40))
@@ -442,6 +593,18 @@ if __name__ == "__main__":
          "Auto-tune tile brightness to match the target", "store_true"),
         ("--recursive", None, None, None,
          "Include subfolders of the source folder", "store_true"),
+        ("--suggest", None, None, None,
+         "Suggest a seamless mosaic resolution and exit", "store_true"),
+        (("-D", "--view-distance"), None, None, float,
+         "Viewing distance in feet (for --suggest)"),
+        ("--print-w", None, None, float,
+         "Print width in inches (for --suggest)"),
+        ("--print-h", None, None, float,
+         "Print height in inches (for --suggest)"),
+        ("--acuity", "?", 1.0, float,
+         "Visual acuity in arcminutes, 1.0 = 20/20 (for --suggest)"),
+        ("--workers", "?", 0, int,
+         "Worker threads for building (0 = auto, 1 = serial)"),
         ("--version", None, None, None, "Show version and exit", "store_true"),
         ("--gui", None, None, None, "Launch GUI", "store_true"),
     )
@@ -472,6 +635,19 @@ if __name__ == "__main__":
         polyfoto_gui.main()
         sys.exit(0)
 
+    # suggest a seamless mosaic resolution and exit
+    if args.suggest:
+        if not (args.view_distance and args.print_w and args.print_h):
+            parser.error(
+                "--suggest needs --view-distance, --print-w and --print-h")
+        s, rows, cols = recommend_resolution(
+            args.view_distance, args.print_w, args.print_h, args.acuity)
+        print("seamless tile size: {:.3f} in".format(s))
+        print("strip mode rows:    {}".format(rows))
+        print("grid mode:          {} x {} ({:,} tiles)".format(
+            rows, cols, rows * cols))
+        sys.exit(0)
+
     # make "tmp" folder if it doesn't exist
     if not os.path.exists(args.x):
         os.makedirs(args.x)
@@ -499,15 +675,17 @@ if __name__ == "__main__":
 
     # make mosaic
     print("BUILDING".ljust(30))
+    workers = args.workers if args.workers > 0 else None
     if mode == "grid":
         cnv = build_grid(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
-            args.grid_cols, args.c, forbid, autotune=args.autotune
+            args.grid_cols, args.c, forbid, autotune=args.autotune,
+            workers=workers
         )
     else:
         cnv = build(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
-            args.p, args.c, forbid, autotune=args.autotune
+            args.p, args.c, forbid, autotune=args.autotune, workers=workers
         )
 
     # overlay cheat

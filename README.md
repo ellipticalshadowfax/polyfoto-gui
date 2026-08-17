@@ -19,6 +19,10 @@ Create image mosaics.
 - **Auto-tune brightness** (`--autotune`): scale each tile's brightness to
   match the target region it fills, so the mosaic tracks the target's tonal
   range. Applies to all modes.
+- **Seamless print suggester** (`--suggest` and the GUI **Suggest** button):
+  recommends a row/column count for a large-format print so individual tiles
+  look seamless until the viewer gets closer than the design viewing distance,
+  based on the 1-arcmin (20/20) resolving power of the eye.
 - **Grid mode** (`--mode grid`): classic equal-rectangle tile matrix instead of
   variable-width strip rows.
 - **Cheat overlay** (`--cheat N`): blend the finished mosaic with the original
@@ -82,6 +86,9 @@ python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --scramble
 
 # auto-tune tile brightness so the mosaic tracks the target's tonal range
 python polyfoto.py -f input.png -d sources -o output.png -n 16 --autotune
+
+# recommend a seamless resolution for a 48x14ft billboard viewed from 250ft
+python polyfoto.py --suggest -D 250 --print-w 576 --print-h 168
 ```
 
 ### GUI Usage
@@ -122,6 +129,12 @@ to cancel a long run; the progress log and preview update live.
 - `--grid-cols` : Grid columns for grid mode. Auto-derived from the aspect
   ratio if omitted.
 - `--recursive` : Include subfolders of the source folder.
+- `--suggest` : Print a recommended seamless resolution and exit. Needs
+  `-D`, `--print-w` and `--print-h`.
+- `-D`, `--view-distance` : Viewing distance in feet for `--suggest`.
+- `--print-w`, `--print-h` : Print width/height in inches for `--suggest`.
+- `--acuity` : Visual acuity in arcminutes for `--suggest`. `1.0` is 20/20;
+  lower is sharper (e.g. `0.75`), higher is more relaxed.
 - `-p` : Proportional center of construction. 0 being the top of the canvas, 1
   being the bottom.
 - `-c` : Proportional chance to consume image. 0 means no image is consumed, 1 each image always consumed

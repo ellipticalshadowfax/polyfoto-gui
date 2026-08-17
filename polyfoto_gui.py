@@ -1,4 +1,5 @@
 import base64
+import math
 import os
 import queue
 import sys
@@ -103,7 +104,16 @@ class MosaicApp(tk.Tk):
         row += 1
 
         self.var_n = tk.StringVar(value="16")
-        self._add_spin(f, row, "Rows", self.var_n, 1, 200)
+        self.frame_n = ttk.Frame(f)
+        self.frame_n.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_n, text="Rows").grid(row=0, column=0, sticky="w")
+        sp_n = ttk.Spinbox(self.frame_n, from_=1, to=2000,
+                           textvariable=self.var_n, width=8)
+        sp_n.grid(row=0, column=1, sticky="ew", padx=4)
+        btn_suggest = ttk.Button(self.frame_n, text="Suggest",
+                                 command=self._open_suggest)
+        btn_suggest.grid(row=0, column=2, padx=(0, 4))
+        self.inputs += [sp_n, btn_suggest]
         row += 1
 
         self.var_p = tk.DoubleVar(value=0.5)
@@ -128,6 +138,13 @@ class MosaicApp(tk.Tk):
             row=row, column=1, sticky="w", padx=4)
         row += 1
 
+        self.var_multicore = tk.BooleanVar(value=True)
+        # build rows/cells in parallel worker threads (consume must stay 0)
+        ttk.Checkbutton(f, text="Multi-core build",
+                        variable=self.var_multicore).grid(
+            row=row, column=1, sticky="w", padx=4)
+        row += 1
+
         self.var_s = tk.StringVar(value="4")
         self._add_spin(f, row, "Rescale", self.var_s, 1, 32)
         row += 1
@@ -145,7 +162,7 @@ class MosaicApp(tk.Tk):
         self.frame_grid = ttk.Frame(f)
         self.frame_grid.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
         ttk.Label(self.frame_grid, text="Grid cols").grid(row=0, column=0, sticky="w")
-        sp_grid = ttk.Spinbox(self.frame_grid, from_=1, to=200,
+        sp_grid = ttk.Spinbox(self.frame_grid, from_=1, to=2000,
                               textvariable=self.var_grid, width=8)
         sp_grid.grid(row=0, column=1, sticky="ew", padx=4)
         self.inputs.append(sp_grid)
@@ -262,6 +279,154 @@ class MosaicApp(tk.Tk):
         if path:
             var.set(path)
 
+    def _open_suggest(self):
+        # Popup that recommends a seamless row/column count for a large-format
+        # print, from viewing distance, print size and visual acuity (20/20
+        # resolves about 1 arcmin, so tile seams vanish once tiles are smaller
+        # than D * tan(1/60 deg) at the viewing distance).
+        if getattr(self, "suggest_win", None) is not None:
+            return
+        win = tk.Toplevel(self)
+        self.suggest_win = win
+        win.title("Mosaic resolution suggester")
+        win.transient(self)
+        win.resizable(False, False)
+
+        def close():
+            self.suggest_win = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+
+        acuity_map = {"20/15 (sharper)": 0.75, "20/20": 1.0, "relaxed (2')": 2.0}
+        var_d = tk.StringVar()
+        var_w = tk.StringVar()
+        var_h = tk.StringVar()
+        var_acuity = tk.StringVar(value="20/20")
+        var_res = tk.StringVar(value="")
+
+        pad = dict(padx=6, pady=3, sticky="w")
+        ttk.Label(win, text="Viewing distance (feet)").grid(
+            row=0, column=0, padx=6, pady=3, sticky="w")
+        ttk.Entry(win, textvariable=var_d, width=10).grid(
+            row=0, column=1, padx=6, pady=3, sticky="w")
+        ttk.Label(win, text="Print width (inches)").grid(
+            row=1, column=0, padx=6, pady=3, sticky="w")
+        ttk.Entry(win, textvariable=var_w, width=10).grid(
+            row=1, column=1, padx=6, pady=3, sticky="w")
+        ttk.Label(win, text="Print height (inches)").grid(
+            row=2, column=0, padx=6, pady=3, sticky="w")
+        ttk.Entry(win, textvariable=var_h, width=10).grid(
+            row=2, column=1, padx=6, pady=3, sticky="w")
+        ttk.Label(win, text="Viewing quality").grid(
+            row=3, column=0, padx=6, pady=3, sticky="w")
+        ttk.Combobox(win, state="readonly", textvariable=var_acuity,
+                     values=tuple(acuity_map), width=10).grid(
+            row=3, column=1, padx=6, pady=3, sticky="w")
+
+        def _read_vals():
+            try:
+                d = float(var_d.get())
+                w = float(var_w.get())
+                h = float(var_h.get())
+                a = acuity_map[var_acuity.get()]
+            except (ValueError, KeyError):
+                messagebox.showerror(
+                    "Polyfoto",
+                    "Enter numeric values for distance and print size.",
+                    parent=win)
+                return None
+            if d <= 0 or w <= 0 or h <= 0:
+                messagebox.showerror(
+                    "Polyfoto", "Distance and print size must be positive.",
+                    parent=win)
+                return None
+            return d, w, h, a
+
+        def use_aspect():
+            path = self.var_f.get().strip()
+            if not path:
+                messagebox.showinfo("Polyfoto", "No input file set.", parent=win)
+                return
+            try:
+                im = polyfoto.imread_s(path)
+            except Exception:
+                messagebox.showerror("Polyfoto", "Could not read input file.",
+                                     parent=win)
+                return
+            wpx, hpx = im.shape[1], im.shape[0]
+            try:
+                w = float(var_w.get()) if var_w.get().strip() else None
+                h = float(var_h.get()) if var_h.get().strip() else None
+            except ValueError:
+                messagebox.showerror("Polyfoto", "Print size must be numeric.",
+                                     parent=win)
+                return
+            if w and h:
+                return
+            if w:
+                var_h.set("{:.1f}".format(w * hpx / wpx))
+            elif h:
+                var_w.set("{:.1f}".format(h * wpx / hpx))
+            else:
+                var_w.set(str(wpx))
+                var_h.set(str(hpx))
+
+        def seam_dist_ft(unit_in, acuity):
+            return unit_in / math.tan(math.radians(acuity / 60.0)) / 12.0
+
+        def calculate():
+            vals = _read_vals()
+            if vals is None:
+                return
+            d, w, h, a = vals
+            s, rows, cols = polyfoto.recommend_resolution(d, w, h, a)
+            lines = ["min seamless tile: {:.3f} in".format(s),
+                     "strip mode rows:   {}".format(rows),
+                     "grid mode:         {} x {} ({:,} tiles)".format(
+                         rows, cols, rows * cols)]
+            try:
+                if self.var_n.get().strip():
+                    nr = int(self.var_n.get())
+                    lines.append("")
+                    lines.append("with current Rows={}: seams vanish at "
+                                 ">= {:.0f} ft".format(
+                                     nr, seam_dist_ft(h / nr, a)))
+            except ValueError:
+                pass
+            try:
+                if self.var_grid.get().strip():
+                    nc = int(self.var_grid.get())
+                    lines.append("with current Grid cols={}: seams vanish at "
+                                 ">= {:.0f} ft".format(
+                                     nc, seam_dist_ft(w / nc, a)))
+            except ValueError:
+                pass
+            var_res.set("\n".join(lines))
+
+        def apply_vals():
+            vals = _read_vals()
+            if vals is None:
+                return
+            d, w, h, a = vals
+            _, rows, cols = polyfoto.recommend_resolution(d, w, h, a)
+            self.var_n.set(str(rows))
+            self.var_grid.set(str(cols))
+
+        btns = ttk.Frame(win)
+        btns.grid(row=4, column=0, columnspan=2, sticky="ew", padx=6, pady=6)
+        ttk.Button(btns, text="Use input aspect",
+                   command=use_aspect).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btns, text="Calculate",
+                   command=calculate).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btns, text="Apply to form",
+                   command=apply_vals).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btns, text="Close", command=close).pack(
+            side=tk.LEFT, padx=2)
+
+        ttk.Label(win, textvariable=var_res, justify="left").grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 8))
+
     def _on_mode_change(self, *_):
         mode = self.var_mode.get()
         if mode == "grid":
@@ -318,11 +483,11 @@ class MosaicApp(tk.Tk):
 
         try:
             n = int(n)
-            if not (1 <= n <= 200):
+            if not (1 <= n <= 2000):
                 raise ValueError()
         except ValueError:
             messagebox.showerror("Polyfoto",
-                                 "Number of rows must be an integer (1-200).")
+                                 "Number of rows must be an integer (1-2000).")
             return
 
         grid_cols = self.var_grid.get().strip()
@@ -348,6 +513,7 @@ class MosaicApp(tk.Tk):
             "forbid": int(self.var_forbid.get() or 0),
             "astyle": self.var_astyle.get(),
             "scramble": bool(self.var_scramble.get()),
+            "workers": 0 if self.var_multicore.get() else 1,
         }
 
         self.cancel_event = threading.Event()
@@ -423,14 +589,16 @@ class MosaicApp(tk.Tk):
                     params["n"], params["grid_cols"], params["c"], forbid,
                     on_progress=self._on_progress,
                     cancel=self.cancel_event, cache=params["cache"],
-                    autotune=params["autotune"])
+                    autotune=params["autotune"],
+                    workers=params["workers"] or None)
             else:
                 cnv = polyfoto.build(
                     params["f"], folder_src, thumbs, params["t"], params["s"],
                     params["n"], params["p"], params["c"], forbid,
                     on_progress=self._on_progress,
                     cancel=self.cancel_event, cache=params["cache"],
-                    autotune=params["autotune"])
+                    autotune=params["autotune"],
+                    workers=params["workers"] or None)
 
             if params["cheat"] > 0:
                 cnv = polyfoto.overlay_cheat(cnv, params["f"], params["cheat"])
