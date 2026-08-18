@@ -44,6 +44,8 @@ class MosaicApp(tk.Tk):
         self._build_preview()
         self.var_mode.trace("w", self._on_mode_change)
         self._on_mode_change()
+        self.var_resmode.trace("w", self._on_resmode_change)
+        self._on_resmode_change()
         self.after(100, self._poll_queue)
 
     def _hide_hidden_files(self):
@@ -145,8 +147,39 @@ class MosaicApp(tk.Tk):
             row=row, column=1, sticky="w", padx=4)
         row += 1
 
+        self.var_resmode = tk.StringVar(value="rescale")
+        self.frame_resmode = ttk.Frame(f)
+        self.frame_resmode.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_resmode, text="Output size").grid(row=0, column=0, sticky="w")
+        combo_resmode = ttk.Combobox(self.frame_resmode, state="readonly", width=10,
+                                     textvariable=self.var_resmode,
+                                     values=("rescale", "pixels"))
+        combo_resmode.grid(row=0, column=1, sticky="ew", padx=4)
+        self.inputs.append(combo_resmode)
+        row += 1
+
         self.var_s = tk.StringVar(value="4")
-        self._add_spin(f, row, "Rescale", self.var_s, 1, 32)
+        self.frame_rescale = ttk.Frame(f)
+        self.frame_rescale.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_rescale, text="Rescale").grid(row=0, column=0, sticky="w")
+        sp_s = ttk.Spinbox(self.frame_rescale, from_=1, to=32,
+                           textvariable=self.var_s, width=8)
+        sp_s.grid(row=0, column=1, sticky="ew", padx=4)
+        self.inputs.append(sp_s)
+        row += 1
+
+        self.var_out_w = tk.StringVar(value="")
+        self.var_out_h = tk.StringVar(value="")
+        self.frame_outpx = ttk.Frame(f)
+        self.frame_outpx.grid(row=row, column=0, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(self.frame_outpx, text="Output px").grid(row=0, column=0, sticky="w")
+        ent_ow = ttk.Entry(self.frame_outpx, textvariable=self.var_out_w, width=8)
+        ent_ow.grid(row=0, column=1, sticky="ew", padx=4)
+        ttk.Label(self.frame_outpx, text="x").grid(row=0, column=2)
+        ent_oh = ttk.Entry(self.frame_outpx, textvariable=self.var_out_h, width=8)
+        ent_oh.grid(row=0, column=3, sticky="ew", padx=4)
+        ttk.Label(self.frame_outpx, text="(blank = auto)").grid(row=0, column=4, sticky="w", padx=4)
+        self.inputs += [ent_ow, ent_oh]
         row += 1
 
         self.var_t = tk.StringVar(value="16")
@@ -324,6 +357,30 @@ class MosaicApp(tk.Tk):
                      values=tuple(acuity_map), width=10).grid(
             row=3, column=1, padx=6, pady=3, sticky="w")
 
+        ttk.Label(win, text="Target megapixels").grid(
+            row=4, column=0, padx=6, pady=3, sticky="w")
+        frame_mp = ttk.Frame(win)
+        frame_mp.grid(row=4, column=1, padx=6, pady=3, sticky="w")
+        var_mp = tk.StringVar()
+        ttk.Entry(frame_mp, textvariable=var_mp, width=8).grid(
+            row=0, column=0, sticky="w")
+        var_aspect = tk.StringVar(value="3:2")
+        ttk.Combobox(frame_mp, textvariable=var_aspect,
+                     values=("1:1", "4:3", "3:2", "16:9"),
+                     width=6).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Button(frame_mp, text="Calculate MP",
+                   command=lambda: calc_mp()).grid(
+            row=0, column=2, sticky="w", padx=4)
+        ttk.Button(frame_mp, text="Apply MP",
+                   command=lambda: apply_mp()).grid(
+            row=0, column=3, sticky="w", padx=4)
+
+        ttk.Label(win, text="Native tile height (px)").grid(
+            row=5, column=0, padx=6, pady=3, sticky="w")
+        var_tileh = tk.StringVar()
+        ttk.Entry(win, textvariable=var_tileh, width=10).grid(
+            row=5, column=1, padx=6, pady=3, sticky="w")
+
         def _read_vals():
             try:
                 d = float(var_d.get())
@@ -392,6 +449,22 @@ class MosaicApp(tk.Tk):
                     lines.append("with current Rows={}: seams vanish at "
                                  ">= {:.0f} ft".format(
                                      nr, seam_dist_ft(h / nr, a)))
+                    out_h = _effective_out_h()
+                    if var_tileh.get().strip():
+                        try:
+                            nh = int(var_tileh.get())
+                            lines.append("")
+                            if out_h:
+                                lines.extend(polyfoto.tile_detail(
+                                    nr, out_h, nh, h, d, a))
+                            else:
+                                lines.append(
+                                    "set the input file to report tile detail")
+                            lines.append(
+                                "full detail needs output height >= {}".format(
+                                    nr * nh))
+                        except ValueError:
+                            pass
             except ValueError:
                 pass
             try:
@@ -402,7 +475,77 @@ class MosaicApp(tk.Tk):
                                      nc, seam_dist_ft(w / nc, a)))
             except ValueError:
                 pass
+            try:
+                if var_mp.get().strip() and var_aspect.get().strip():
+                    aspect = polyfoto.parse_aspect(var_aspect.get())
+                    if aspect and aspect > 0:
+                        mw, mh = polyfoto.megapixel_size(
+                            float(var_mp.get()), aspect)
+                        lines.append("")
+                        lines.append("target MP: {} x {} ({:.1f} MP)".format(
+                            mw, mh, mw * mh / 1e6))
+                        lines.append("print DPI: {:.1f} x {:.1f}".format(
+                            mw / w, mh / h))
+            except (ValueError, TypeError):
+                pass
             var_res.set("\n".join(lines))
+
+        def _effective_out_h():
+            try:
+                if self.var_resmode.get() == "pixels" and \
+                        self.var_out_h.get().strip():
+                    return int(self.var_out_h.get())
+                if self.var_f.get().strip():
+                    im = polyfoto.imread_s(self.var_f.get().strip())
+                    return im.shape[0] * int(self.var_s.get() or 4)
+            except Exception:
+                pass
+            return None
+
+        def calc_mp():
+            try:
+                mp = float(var_mp.get())
+                aspect = polyfoto.parse_aspect(var_aspect.get())
+            except (ValueError, TypeError):
+                messagebox.showerror(
+                    "Polyfoto", "Enter a valid MP and aspect (e.g. 3:2).",
+                    parent=win)
+                return
+            if mp <= 0 or aspect is None or aspect <= 0:
+                messagebox.showerror(
+                    "Polyfoto", "MP and aspect must be positive.", parent=win)
+                return
+            mw, mh = polyfoto.megapixel_size(mp, aspect)
+            lines = ["output size: {} x {} ({:.1f} MP)".format(
+                mw, mh, mw * mh / 1e6)]
+            try:
+                pw = float(var_w.get())
+                ph = float(var_h.get())
+                lines.append("print DPI:   {:.1f} x {:.1f}".format(
+                    mw / pw, mh / ph))
+            except (ValueError, ZeroDivisionError):
+                pass
+            var_res.set("\n".join(lines))
+
+        def apply_mp():
+            try:
+                mp = float(var_mp.get())
+                aspect = polyfoto.parse_aspect(var_aspect.get())
+            except (ValueError, TypeError):
+                messagebox.showerror(
+                    "Polyfoto", "Enter a valid MP and aspect (e.g. 3:2).",
+                    parent=win)
+                return
+            if mp <= 0 or aspect is None or aspect <= 0:
+                messagebox.showerror(
+                    "Polyfoto", "MP and aspect must be positive.", parent=win)
+                return
+            mw, mh = polyfoto.megapixel_size(mp, aspect)
+            self.var_out_w.set(str(mw))
+            self.var_out_h.set(str(mh))
+            self.var_resmode.set("pixels")
+            self._on_resmode_change()
+            var_res.set("Output size set to {} x {} px.".format(mw, mh))
 
         def apply_vals():
             vals = _read_vals()
@@ -414,7 +557,7 @@ class MosaicApp(tk.Tk):
             self.var_grid.set(str(cols))
 
         btns = ttk.Frame(win)
-        btns.grid(row=4, column=0, columnspan=2, sticky="ew", padx=6, pady=6)
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", padx=6, pady=6)
         ttk.Button(btns, text="Use input aspect",
                    command=use_aspect).pack(side=tk.LEFT, padx=2)
         ttk.Button(btns, text="Calculate",
@@ -425,7 +568,7 @@ class MosaicApp(tk.Tk):
             side=tk.LEFT, padx=2)
 
         ttk.Label(win, textvariable=var_res, justify="left").grid(
-            row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 8))
+            row=7, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 8))
 
     def _on_mode_change(self, *_):
         mode = self.var_mode.get()
@@ -445,6 +588,14 @@ class MosaicApp(tk.Tk):
             self.frame_forbid.grid_remove()
             self.frame_astyle.grid_remove()
             self.frame_scramble.grid_remove()
+
+    def _on_resmode_change(self, *_):
+        if self.var_resmode.get() == "pixels":
+            self.frame_rescale.grid_remove()
+            self.frame_outpx.grid()
+        else:
+            self.frame_outpx.grid_remove()
+            self.frame_rescale.grid()
 
     def _set_running(self, running):
         state = tk.DISABLED if running else tk.NORMAL
@@ -493,6 +644,19 @@ class MosaicApp(tk.Tk):
         grid_cols = self.var_grid.get().strip()
         grid_cols = int(grid_cols) if grid_cols else None
 
+        out_w = self.var_out_w.get().strip()
+        out_h = self.var_out_h.get().strip()
+        try:
+            out_w = int(out_w) if out_w else None
+            out_h = int(out_h) if out_h else None
+            if (out_w is not None and out_w <= 0) or \
+                    (out_h is not None and out_h <= 0):
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror(
+                "Polyfoto", "Output width/height must be positive integers.")
+            return
+
         params = {
             "mode": mode,
             "f": f,
@@ -514,6 +678,8 @@ class MosaicApp(tk.Tk):
             "astyle": self.var_astyle.get(),
             "scramble": bool(self.var_scramble.get()),
             "workers": 0 if self.var_multicore.get() else 1,
+            "out_w": out_w,
+            "out_h": out_h,
         }
 
         self.cancel_event = threading.Event()
@@ -590,7 +756,8 @@ class MosaicApp(tk.Tk):
                     on_progress=self._on_progress,
                     cancel=self.cancel_event, cache=params["cache"],
                     autotune=params["autotune"],
-                    workers=params["workers"] or None)
+                    workers=params["workers"] or None,
+                    out_w=params["out_w"], out_h=params["out_h"])
             else:
                 cnv = polyfoto.build(
                     params["f"], folder_src, thumbs, params["t"], params["s"],
@@ -598,7 +765,8 @@ class MosaicApp(tk.Tk):
                     on_progress=self._on_progress,
                     cancel=self.cancel_event, cache=params["cache"],
                     autotune=params["autotune"],
-                    workers=params["workers"] or None)
+                    workers=params["workers"] or None,
+                    out_w=params["out_w"], out_h=params["out_h"])
 
             if params["cheat"] > 0:
                 cnv = polyfoto.overlay_cheat(cnv, params["f"], params["cheat"])

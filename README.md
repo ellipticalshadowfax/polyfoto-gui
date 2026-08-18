@@ -23,6 +23,19 @@ Create image mosaics.
   recommends a row/column count for a large-format print so individual tiles
   look seamless until the viewer gets closer than the design viewing distance,
   based on the 1-arcmin (20/20) resolving power of the eye.
+- **Absolute output resolution** (`--out-w` / `--out-h` and the GUI **Output
+  size** control): render the mosaic at an exact pixel size instead of the
+  `-s` rescale factor. A blank axis auto-derives from the target's aspect
+  ratio, and a mismatched aspect is letterboxed (scale-to-fit on a black
+  canvas) instead of distorted.
+- **Megapixel target** (`--suggest --mp N --aspect 3:2` and the GUI **Suggest**
+  popup): compute the pixel width/height for a target megapixel count and
+  aspect ratio, plus the resulting print DPI. **Apply MP** sets the main
+  form's output size so the run resamples the target to exactly that size.
+- **Tile-detail suggester** (`--suggest --tile-h N` and the GUI **Suggest**
+  popup): reports how each tile is rendered (upscaled or downscaled vs its
+  native pixel height) and the minimum viewing distance at which individual
+  tile pixels stay below the eye's resolving power.
 - **Grid mode** (`--mode grid`): classic equal-rectangle tile matrix instead of
   variable-width strip rows.
 - **Cheat overlay** (`--cheat N`): blend the finished mosaic with the original
@@ -89,6 +102,12 @@ python polyfoto.py -f input.png -d sources -o output.png -n 16 --autotune
 
 # recommend a seamless resolution for a 48x14ft billboard viewed from 250ft
 python polyfoto.py --suggest -D 250 --print-w 576 --print-h 168
+
+# render the mosaic at an exact output size (height auto-derives)
+python polyfoto.py -f input.png -d sources -o output.png -n 16 --out-w 8000
+
+# target a 100 megapixel output at a 3:2 aspect, and check tile sharpness
+python polyfoto.py --suggest -D 250 --print-w 576 --print-h 168 --mp 100 --aspect 3:2 --tile-h 3000
 ```
 
 ### GUI Usage
@@ -102,6 +121,13 @@ python polyfoto_gui.py
 
 Pick a mode, fill in the input/output fields, and press **Run**. Use **Stop**
 to cancel a long run; the progress log and preview update live.
+
+The **Output size** control toggles between the Rescale factor and an exact
+pixel output (width/height; blank = auto-derive). The **Suggest** button opens
+a calculator that recommends seamless rows/columns from viewing distance and
+print size, converts a target megapixel count and aspect ratio into an output
+size (+ print DPI, **Apply MP** sets it on the form), and checks whether
+individual tiles are up- or downscaled given their native pixel height.
 
 ### Required arguments
 
@@ -138,7 +164,16 @@ to cancel a long run; the progress log and preview update live.
 - `-p` : Proportional center of construction. 0 being the top of the canvas, 1
   being the bottom.
 - `-c` : Proportional chance to consume image. 0 means no image is consumed, 1 each image always consumed
-- `-s` : Rescaling factor. Normally 4x target size.
+- `-s` : Rescaling factor. Normally 4x target size. Ignored when `--out-w` or
+  `--out-h` is given.
+- `--out-w`, `--out-h` : Output pixel width/height. Overrides `-s`. A blank
+  axis auto-derives from the target's aspect ratio; mismatched aspects are
+  letterboxed on a black canvas.
+- `--mp` : Target megapixels for `--suggest`. Needs `--aspect`.
+- `--aspect` : Aspect ratio W:H or float (e.g. `3:2`, `16:9`) for
+  `--suggest --mp`.
+- `--tile-h` : Native tile pixel height for `--suggest`; reports whether tiles
+  are up- or downscaled and the minimum sharp viewing distance.
 - `-t` : Pixel height of thumbnails. Used for the math operations, 16px height
   by default.
 - `-x` : Output folder name for thumbnails. "tmp" by default.

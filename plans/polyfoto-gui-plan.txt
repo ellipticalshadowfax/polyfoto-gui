@@ -492,5 +492,122 @@ HANDOFF (filled in by agent after completion):
     .gitignore.
 
 ================================================================================
+SESSION 5 — OUTPUT RESOLUTION: ABSOLUTE PIXELS + MP + VIEWING-DISTANCE CALC
+===============================================================================
+
+START NEW CHAT. Requires SESSIONS 1-4 complete.
+
+BACKGROUND (read before starting):
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto.py
+    /home/tb-desktop/codex/github/polyfoto-gui/polyfoto_gui.py
+    /home/tb-desktop/codex/github/polyfoto-gui/README.md
+
+CONTEXT:
+    The output canvas is currently always `target x rescale` and tiles are
+    stretched to the row/cell height, so tile native resolution is never
+    preserved and there is no absolute output-size control. This session adds
+    an absolute pixel output (with aspect-fit letterboxing), a megapixel-to-
+    resolution calculator, and a tile-sharpness/viewing-distance calculator.
+    A full-res "stitch at native tile res" output option was considered and
+    deliberately DROPPED (it could produce enormous canvases that blow up a
+    system); only the output-size mechanisms below were implemented.
+
+WHAT TO DO:
+
+  1. polyfoto.py — absolute output size:
+     - fit_canvas(cnv, out_w, out_h, bg=(0,0,0)): resize to exactly
+       out_w x out_h preserving aspect; scale-to-fit and center on a black
+       canvas when aspects differ (no distortion).
+     - _sized_canvas(cnv, rescale, out_w, out_h): if out_w/out_h given, fit
+       (blank axis auto-derives from source aspect); else the old rescale
+       resize. Use it in build() and build_grid().
+     - Add out_w=None, out_h=None params to build() and build_grid() (after
+       workers/parallel, positional-compatible).
+
+  2. polyfoto.py — calculators:
+     - parse_aspect(s): W:H string ("3:2", "16:9") or float -> W/H; None if
+       empty; ValueError on garbage.
+     - megapixel_size(mp, aspect): (w, h) from h = sqrt(mp*1e6/aspect).
+     - tile_detail(rows, out_h, native_h, print_h=None, view_dist_ft=None,
+       acuity=1.0) -> list of lines: output px per tile, up/downscale ratio
+       vs native, effective px (min of the two), and min sharp viewing
+       distance (print_h/rows)/(eff_px*tan(1/60 deg)) in -> ft.
+
+  3. CLI (__main__):
+     - New flags: --out-w, --out-h (int), --mp (float), --aspect (str),
+       --tile-h (int). Pass out_w/out_h to build/build_grid.
+     - Extend --suggest: with --tile-h print tile_detail lines; with --mp
+       (requires --aspect) print output size + print DPI.
+
+  4. polyfoto_gui.py:
+     - Output size group: "rescale"/"pixels" combobox toggling between the
+       Rescale spinbox and Output-px width/height entries (blank = auto).
+     - Suggest popup: Target megapixels + aspect combobox (editable, presets
+       1:1/4:3/3:2/16:9) with "Calculate MP" (WxH + print DPI) and "Apply MP"
+       (sets main-form output px + pixel mode); Native tile height entry;
+       Calculate appends tile-detail lines and the MP output using the
+       effective output height (pixels mode value, else target_h * rescale).
+     - Wire out_w/out_h through _run/_worker (validate positive ints).
+
+  5. README.md: document --out-w/--out-h/--mp/--aspect/--tile-h, the Output
+     size toggle, and the Suggest popup additions.
+
+  6. Verify: python -m py_compile polyfoto.py polyfoto_gui.py; functional
+     CLI smoke tests for --out-w, --suggest --mp/--aspect/--tile-h, aspect
+     fit-letterbox, and antimosaic regression. Clean up test artifacts.
+
+HANDOFF (filled in by agent after completion):
+    Status: COMPLETE
+
+    Added to polyfoto.py:
+      - fit_canvas(cnv, out_w, out_h, bg=(0,0,0)): exact out_w x out_h output
+        with aspect-preserving scale-to-fit letterboxing on black when the
+        aspects differ. The mosaic still fills the whole canvas (pad regions
+        are dark target regions for tile matching).
+      - _sized_canvas(cnv, rescale, out_w, out_h): absolute-size path (blank
+        axis auto-derives aspect) vs the old rescale path. Used by both
+        build() and build_grid(), which gained out_w=None/out_h=None params
+        appended after workers/parallel.
+      - parse_aspect(s): "3:2"/"16:9"/float -> W/H, None when empty, ValueError
+        on garbage.
+      - megapixel_size(mp, aspect): 100 MP @ 3:2 -> (12247, 8165).
+      - tile_detail(rows, out_h, native_h, print_h, view_dist_ft, acuity):
+        per-tile output px, up/downscale ratio, effective px, and min sharp
+        viewing distance (uses the smaller of output px and native px so a
+        downscaled render is not over-credited).
+      - CLI: --out-w, --out-h, --mp, --aspect, --tile-h; --suggest prints
+        tile-detail lines (--tile-h) and MP output + print DPI (--mp
+        --aspect). out_w/out_h passed through to build/build_grid.
+
+    Added to polyfoto_gui.py:
+      - Output size group with "rescale"/"pixels" toggle (frame_rescale vs
+        frame_outpx swapped by _on_resmode_change); pixel entries blank = auto.
+      - _run validates positive-int output px and adds out_w/out_h to params;
+        _worker passes them to build/build_grid.
+      - Suggest popup: Target megapixels + editable aspect combobox
+        (Calculate MP -> WxH + print DPI; Apply MP -> sets main-form output
+        px and switches to pixels mode); Native tile height entry feeds
+        tile_detail in Calculate using the effective output height
+        (pixels-mode out_h, else target_h * rescale), plus the
+        "full detail needs output height >= rows*native_h" hint.
+
+    README: documented the new flags, the Output size toggle, and the
+    Suggest popup additions (megapixel + tile-detail calculators).
+
+    VERIFICATION (venv: .venv/bin/python):
+      - python -m py_compile polyfoto.py polyfoto_gui.py : PASS
+      - import polyfoto_gui : OK
+      - CLI --suggest -D 250 --print-w 576 --print-h 168 --mp 100 --aspect
+        3:2 --tile-h 3000 : prints seams, MP output 12247x8165, print DPI,
+        and tile-detail lines (native res at 3000px rows) : PASS
+      - strip run --out-w 3000 : output 3000 x 3000 : PASS
+      - aspect-fit letterbox: 1200x600 target forced to 800x800, no
+        distortion, mosaic fills full canvas : PASS
+      - antimosaic regression (old flags) : 4000 x 4000 output : PASS
+      - Cleanup: test_src/, test_tmp/, test_*.png, tmp/ removed; only the
+        two source files modified (pre-existing uncommitted session-1..4
+        work left untouched).
+
+===============================================================================
 END OF PLAN
 ================================================================================

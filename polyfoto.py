@@ -185,6 +185,86 @@ def recommend_resolution(view_dist_ft, size_w_in, size_h_in,
     return s, rows, cols
 
 
+def fit_canvas(cnv, out_w, out_h, bg=(0, 0, 0)):
+    # Resize cnv to exactly out_w x out_h, preserving its aspect by scaling to
+    # fit inside and centering on a solid background canvas when the aspects
+    # differ (no distortion).
+    imh, imw, *_ = cnv.shape
+    scale = min(out_w / imw, out_h / imh)
+    nw = max(1, rint(imw * scale))
+    nh = max(1, rint(imh * scale))
+    small = cv2.resize(cnv, (nw, nh))
+    canvas = np.full((out_h, out_w, 3), bg, dtype=np.uint8)
+    y0 = (out_h - nh) // 2
+    x0 = (out_w - nw) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = small
+    return canvas
+
+
+def _sized_canvas(cnv, rescale, out_w, out_h):
+    # Build the canvas from an absolute output size when out_w/out_h is given
+    # (a blank axis auto-derives from the source aspect), else use rescale.
+    if out_w or out_h:
+        imh, imw = cnv.shape[:2]
+        if out_w and out_h:
+            return fit_canvas(cnv, out_w, out_h)
+        if out_w:
+            return fit_canvas(cnv, out_w, rint(out_w * imh / imw))
+        return fit_canvas(cnv, rint(out_h * imw / imh), out_h)
+    return cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
+
+
+def parse_aspect(s):
+    # Parse a W:H aspect string ("3:2", "16:9") or a plain float into W/H.
+    s = (s or "").strip()
+    if not s:
+        return None
+    if ":" in s:
+        a, b = s.split(":", 1)
+        try:
+            return float(a) / float(b)
+        except (ValueError, ZeroDivisionError):
+            raise ValueError("bad aspect ratio: '{}'".format(s))
+    try:
+        return float(s)
+    except ValueError:
+        raise ValueError("bad aspect ratio: '{}'".format(s))
+
+
+def megapixel_size(mp, aspect):
+    # Pixel width/height for a target megapixel count at a given W/H aspect.
+    h = math.sqrt(mp * 1e6 / aspect)
+    return rint(aspect * h), rint(h)
+
+
+def tile_detail(rows, out_h, native_h, print_h=None,
+                view_dist_ft=None, acuity=1.0):
+    # Report how each tile is rendered at the given output size: output pixels
+    # per tile, up/downscale vs native, and the minimum viewing distance at
+    # which individual tile pixels fall below the eye's resolving power.
+    out_px = out_h / rows if rows else 0.0
+    ratio = out_px / native_h if native_h else None
+    eff = min(out_px, native_h) if native_h else out_px
+    lines = [
+        "output px per tile:  {:.1f}".format(out_px),
+        "native tile height:  {} px".format(native_h),
+    ]
+    if ratio is not None:
+        if ratio < 1:
+            kind = "downscaled"
+        elif ratio > 1:
+            kind = "upscaled"
+        else:
+            kind = "native res"
+        lines.append("tiles are {} ({:.2f}x native)".format(kind, ratio))
+        lines.append("effective px per tile: {:.1f}".format(eff))
+    if print_h and view_dist_ft and eff > 0:
+        s = print_h / rows
+        d_in = s / (eff * math.tan(math.radians(acuity / 60.0)))
+        lines.append("min sharp viewing dist: {:.1f} ft".format(d_in / 12.0))
+    return lines
+
+
 def tonal_range(file_in, thumbs, thumbsize, row_num):
     widths = [im.shape[1] for _, im, *rest in thumbs
               if len(im.shape) == 3 and im.shape[2] == 3]
@@ -212,9 +292,74 @@ def tonal_range(file_in, thumbs, thumbsize, row_num):
     return min(lib), max(lib), min(means), max(means)
 
 
+class _ThumbPack:
+    def __init__(self, thumbs):
+        self.rebuild(thumbs)
+
+    def rebuild(self, thumbs):
+        groups = {}
+        for key in thumbs:
+            name, im, *rest = key
+            if len(im.shape) != 3 or im.shape[2] != 3:
+                continue
+            w = im.shape[1]
+            groups.setdefault(w, []).append((key, rest[0] if rest else None))
+        self.keys = list()
+        self.origins = list()
+        self.groups = list()
+        for w in sorted(groups):
+            kws = [k for k, o in groups[w]]
+            ors = [o for k, o in groups[w]]
+            self.keys += kws
+            self.origins += ors
+            self.groups.append(
+                (w, np.stack([k[1] for k in kws]).astype(np.int16)))
+
+    def metrics(self, win, forbid, ref):
+        out = np.empty(len(self.keys))
+        i = 0
+        for w, tw in self.groups:
+            n = tw.shape[0]
+            winw = win[:, :w]
+            cw = winw.shape[1]
+            d = np.abs(winw.astype(np.int16)[None] - tw[:, :, :cw, :])
+            out[i:i + n] = d.mean(axis=(1, 2, 3))
+            i += n
+        if forbid > 0 and self.origins:
+            origins = np.array([o if o is not None else -1
+                                for o in self.origins])
+            close = (origins >= 0) & (np.abs(origins - ref) < forbid)
+            out = out + close * 1e18
+        return out
+
+
+def _best_key(tmp, xx, thumbs, forbid, ref, pack):
+    if pack is not None and pack.keys:
+        win = tmp[:, xx:]
+        metrics = pack.metrics(win, forbid, ref)
+        return pack.keys[int(np.argmin(metrics))]
+    compare = list()
+    for key in thumbs:
+        name, im, *rest = key
+        origin = rest[0] if rest else None
+        if len(im.shape) != 3 or im.shape[2] != 3:
+            continue
+        prt = tmp[:, xx:xx + im.shape[1]]
+        if prt.shape[1] == 0:
+            continue
+        diff = abs(prt - im[:, :prt.shape[1]])
+        metric = sum(cv2.sumElems(diff)) / prt.size
+        if origin is not None and forbid > 0:
+            if abs(origin - ref) < forbid:
+                metric += 1e18
+        compare.append((metric, key))
+    _, key = min(compare)
+    return key
+
+
 def _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy, folder_src,
                thumbsize, forbid_reconstruction, autotune, cache, consume,
-               cancel, resized, on_placement=None):
+               cancel, resized, pack=None, on_placement=None):
     xa = 0
     row = cnv[ha:hb, :]
     tmp = resize_landscape(row, thumbsize)
@@ -229,33 +374,22 @@ def _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy, folder_src,
         if xx >= tmp.shape[1]:
             break
 
-        compare = list()
-        for key in thumbs:
-            name, im, *rest = key
-            origin = rest[0] if rest else None
-            # sanity checking
-            if len(im.shape) != 3 or im.shape[2] != 3:
-                continue
-            prt = tmp[:, xx:xx + im.shape[1]]
-            if prt.shape[1] == 0:
-                continue
-            diff = abs(prt - im[:, :prt.shape[1]])
-            metric = sum(cv2.sumElems(diff)) / prt.size
-            if origin is not None and forbid_reconstruction > 0:
-                if abs(origin - orig_row) < forbid_reconstruction:
-                    metric += 1e18
-            compare.append((metric, key))
-
-        _, key = min(compare)
+        key = _best_key(tmp, xx, thumbs, forbid_reconstruction, orig_row, pack)
         name, im, *rest = key
 
         # chance to consume
+        removed = False
         if consume and random.random() < consume:
             thumbs.remove(key)
+            removed = True
 
         # cycle thumbnails
         if not thumbs:
-            thumbs = thumbs_copy.copy()
+            thumbs[:] = thumbs_copy
+            if pack is not None:
+                pack.rebuild(thumbs)
+        elif removed and pack is not None:
+            pack.rebuild(thumbs)
 
         path_src = os.path.join(folder_src, name)
 
@@ -290,9 +424,8 @@ def _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy, folder_src,
 def build(file_in, folder_src, thumbs, thumbsize,
           rescale, row_num, row_prop, consume,
           forbid_reconstruction=0, on_progress=None, cancel=None,
-          cache=True, autotune=False, workers=None):
-    cnv = to_bgr(imread_s(file_in))
-    cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
+          cache=True, autotune=False, workers=None, out_w=None, out_h=None):
+    cnv = _sized_canvas(to_bgr(imread_s(file_in)), rescale, out_w, out_h)
     cnvh, cnvw, *_ = cnv.shape
 
     rowh = cnvh / row_num
@@ -303,6 +436,7 @@ def build(file_in, folder_src, thumbs, thumbsize,
     len_slices = len(u)
     thumbs_copy = thumbs.copy()
     resized = dict()
+    pack = _ThumbPack(thumbs) if thumbs else None
 
     f = sort_closure(row_prop, row_num)
     ordered = sorted(slices, key=f)
@@ -335,7 +469,8 @@ def build(file_in, folder_src, thumbs, thumbsize,
             orig_row, ha, hb = row
             placed = _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy,
                                 folder_src, thumbsize, forbid_reconstruction,
-                                autotune, cache, consume, cancel, resized)
+                                autotune, cache, consume, cancel, resized,
+                                pack=pack)
             if placed is None:
                 return
             report_row(placed)
@@ -371,7 +506,7 @@ def build(file_in, folder_src, thumbs, thumbsize,
             _place_row(cnv, ha, hb, orig_row, thumbs, thumbs_copy,
                        folder_src, thumbsize, forbid_reconstruction,
                        autotune, cache, consume, cancel, resized,
-                       on_placement=on_placement)
+                       pack=pack, on_placement=on_placement)
 
     msg = f"{len_slices} / {len_slices} rows".ljust(40)
     if on_progress is not None:
@@ -383,37 +518,26 @@ def build(file_in, folder_src, thumbs, thumbsize,
 
 def _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs, thumbs_copy,
                      folder_src, thumbsize, forbid_reconstruction, autotune,
-                     cache, consume, cancel, resized):
+                     cache, consume, cancel, resized, pack=None):
     cell = cnv[ha:hb, xa:xb]
 
     tmp = resize_landscape(cell, thumbsize)
-    compare = list()
-    for key in thumbs:
-        name, im, *rest = key
-        origin = rest[0] if rest else None
-        # sanity checking
-        if len(im.shape) != 3 or im.shape[2] != 3:
-            continue
-        prt = tmp[:, :im.shape[1]]
-        if prt.shape[1] == 0:
-            continue
-        diff = abs(prt - im[:, :prt.shape[1]])
-        metric = sum(cv2.sumElems(diff)) / prt.size
-        if origin is not None and forbid_reconstruction > 0:
-            if abs(origin - r) < forbid_reconstruction:
-                metric += 1e18
-        compare.append((metric, key))
-
-    _, key = min(compare)
+    key = _best_key(tmp, 0, thumbs, forbid_reconstruction, r, pack)
     name, im, *rest = key
 
     # chance to consume
+    removed = False
     if consume and random.random() < consume:
         thumbs.remove(key)
+        removed = True
 
     # cycle thumbnails
     if not thumbs:
-        thumbs = thumbs_copy.copy()
+        thumbs[:] = thumbs_copy
+        if pack is not None:
+            pack.rebuild(thumbs)
+    elif removed and pack is not None:
+        pack.rebuild(thumbs)
 
     path_src = os.path.join(folder_src, name)
     # cache full-res tiles at the current cell height to speed up rebuilds
@@ -440,9 +564,9 @@ def _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs, thumbs_copy,
 def build_grid(file_in, folder_src, thumbs, thumbsize,
                rescale, row_num, grid_cols, consume,
                forbid_reconstruction=0, on_progress=None, cancel=None,
-               cache=True, autotune=False, workers=None, parallel=None):
-    cnv = to_bgr(imread_s(file_in))
-    cnv = cv2.resize(cnv, (cnv.shape[1] * rescale, cnv.shape[0] * rescale))
+               cache=True, autotune=False, workers=None, parallel=None,
+               out_w=None, out_h=None):
+    cnv = _sized_canvas(to_bgr(imread_s(file_in)), rescale, out_w, out_h)
     cnvh, cnvw, *_ = cnv.shape
 
     if grid_cols is None:
@@ -453,6 +577,7 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
 
     thumbs_copy = thumbs.copy()
     resized = dict()
+    pack = _ThumbPack(thumbs) if thumbs else None
     total = row_num * grid_cols
     done = 0
     if workers is None:
@@ -482,7 +607,8 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
             r, ha, hb, c, xa, xb = task
             _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs, thumbs_copy,
                              folder_src, thumbsize, forbid_reconstruction,
-                             autotune, cache, consume, cancel, resized)
+                             autotune, cache, consume, cancel, resized,
+                             pack=pack)
             report_cell()
 
         def work_row(r):
@@ -496,7 +622,7 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
                 _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs,
                                  thumbs_copy, folder_src, thumbsize,
                                  forbid_reconstruction, autotune, cache,
-                                 consume, cancel, resized)
+                                 consume, cancel, resized, pack=pack)
                 report_cell()
 
         if parallel == "cell":
@@ -535,7 +661,7 @@ def build_grid(file_in, folder_src, thumbs, thumbsize,
                 _place_grid_cell(cnv, ha, hb, xa, xb, r, c, thumbs,
                                  thumbs_copy, folder_src, thumbsize,
                                  forbid_reconstruction, autotune, cache,
-                                 consume, cancel, resized)
+                                 consume, cancel, resized, pack=pack)
                 done += 1
 
                 msg = f"{c + 1} / {grid_cols} cells, " + \
@@ -605,6 +731,16 @@ if __name__ == "__main__":
          "Visual acuity in arcminutes, 1.0 = 20/20 (for --suggest)"),
         ("--workers", "?", 0, int,
          "Worker threads for building (0 = auto, 1 = serial)"),
+        ("--out-w", "?", None, int,
+         "Output width in pixels (overrides -s)"),
+        ("--out-h", "?", None, int,
+         "Output height in pixels (overrides -s)"),
+        ("--mp", "?", None, float,
+         "Target megapixels (for --suggest)"),
+        ("--aspect", "?", None, str,
+         "Aspect ratio W:H or float (for --suggest --mp)"),
+        ("--tile-h", "?", None, int,
+         "Native tile pixel height (for --suggest)"),
         ("--version", None, None, None, "Show version and exit", "store_true"),
         ("--gui", None, None, None, "Launch GUI", "store_true"),
     )
@@ -646,6 +782,24 @@ if __name__ == "__main__":
         print("strip mode rows:    {}".format(rows))
         print("grid mode:          {} x {} ({:,} tiles)".format(
             rows, cols, rows * cols))
+        if args.tile_h:
+            for line in tile_detail(
+                    rows, rows * args.tile_h, args.tile_h, args.print_h,
+                    args.view_distance, args.acuity):
+                print(line)
+        if args.mp:
+            if not args.aspect:
+                parser.error("--suggest --mp needs --aspect")
+            try:
+                aspect = parse_aspect(args.aspect)
+            except ValueError as e:
+                parser.error(str(e))
+            w, h = megapixel_size(args.mp, aspect)
+            print("target megapixels:  {:.1f}".format(args.mp))
+            print("output size:        {} x {} ({:.1f} MP)".format(
+                w, h, w * h / 1e6))
+            print("print DPI:          {:.1f} x {:.1f}".format(
+                w / args.print_w, h / args.print_h))
         sys.exit(0)
 
     # make "tmp" folder if it doesn't exist
@@ -680,12 +834,13 @@ if __name__ == "__main__":
         cnv = build_grid(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
             args.grid_cols, args.c, forbid, autotune=args.autotune,
-            workers=workers
+            workers=workers, out_w=args.out_w, out_h=args.out_h
         )
     else:
         cnv = build(
             args.f, folder_src, thumbs, args.t, args.s, args.n,
-            args.p, args.c, forbid, autotune=args.autotune, workers=workers
+            args.p, args.c, forbid, autotune=args.autotune, workers=workers,
+            out_w=args.out_w, out_h=args.out_h
         )
 
     # overlay cheat
