@@ -1,26 +1,4 @@
-import setuptools
-
-with open("README.md", "r") as f:
-    long_description = f.read()
-
-setuptools.setup(
-    name="polyfoto",
-    version="0.3.1",
-    author="Shane Drabing",
-    author_email="shane.drabing@gmail.com",
-    packages=setuptools.find_packages(),
-    url="https://github.com/shanedrabing/polyfoto",
-    description="Create image mosaics.",
-    long_description=long_description,
-    long_description_content_type="text/markdown",
-    classifiers=[
-        "Programming Language :: Python :: 3",
-        "License :: OSI Approved :: MIT License",
-    ],
-    data_files=[
-        ("", ["LICENSE"])
-    ],
-    install_requires=[
-        "opencv-python", "numpy"
-    ]
-)
+# Packaging is now handled by pyproject.toml.
+# This file is kept for legacy editable-install compatibility only.
+from setuptools import setup
+setup()

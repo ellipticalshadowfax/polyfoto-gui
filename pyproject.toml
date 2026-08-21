@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polyfoto-gui"
+version = "0.1.0b1"
+description = "Create image mosaics — engine, CLI, and Tkinter GUI."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Shane Drabing", email = "shane.drabing@gmail.com" }
+]
+requires-python = ">=3.8"
+dependencies = [
+    "opencv-python",
+    "numpy",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Development Status :: 4 - Beta",
+    "Topic :: Multimedia :: Graphics",
+]
+
+[project.urls]
+Homepage = "https://github.com/ellipticalshadowfax/polyfoto-gui"
+Issues = "https://github.com/ellipticalshadowfax/polyfoto-gui/issues"
+
+[project.scripts]
+polyfoto-gui = "polyfoto_gui:main"
+
+[tool.setuptools]
+py-modules = ["polyfoto", "polyfoto_gui"]

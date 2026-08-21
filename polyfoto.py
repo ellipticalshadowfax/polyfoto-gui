@@ -1,6 +1,6 @@
 __author__ = "Shane Drabing"
 __license__ = "MIT"
-__version__ = "0.4.0"
+__version__ = "0.1.0b1"
 __email__ = "shane.drabing@gmail.com"
 
 import concurrent.futures
