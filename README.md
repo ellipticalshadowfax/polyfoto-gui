@@ -2,13 +2,16 @@
 
 Create image mosaics.
 
+Polyfoto runs fully offline at runtime: no API keys, model files, LLM, or MCP
+services are required to install or use it.
+
 ## Showcase
 
 *"Before and After Science" by Brian Eno*|*"Scott 3" by Scott Walker*
 -|-
 <img src="docs/bna_science_mosaic.jpg" width="100%" height="auto">|<img src="docs/scott3_mosaic.jpg" width="100%" height="auto">
 
-## New in 0.4.0
+## New in 0.1.0b1 (beta)
 
 - **Antimosaic mode** (`--mode antimosaic`): slice a single image into tiles and
   use those as the tile pool for a self-mosaic. Tiles can be full-width row
@@ -44,32 +47,73 @@ Create image mosaics.
   skip tiles whose origin row is closer than `N` rows to the current target row.
 - **Recursive folders** (`--recursive`): include subfolders of the source
   folder when building the tile pool.
-- **Graphical interface**: a Tkinter GUI (`python polyfoto.py --gui` or
-  `python polyfoto_gui.py`) with a mode selector, all options, Stop button,
+- **Graphical interface**: a Tkinter GUI (`polyfoto-gui`, or
+  `python -m polyfoto --gui`) with a mode selector, all options, Stop button,
   progress log, and output preview.
-- **Progress / cancel**: engine functions accept `on_progress` and `cancel`
-  hooks so long runs can report status and be stopped.
+
+## Prerequisites
+
+- Python 3.8 or newer with `venv` and `pip`. The dependencies
+  (`opencv-python`, `numpy`) are installed automatically by pip.
+- **GUI only:** Tkinter, which is bundled with many Python installations. On
+  Debian/Ubuntu install it with `sudo apt install python3-tk`; on Fedora use
+  `sudo dnf install python3-tkinter`.
+- **GUI only:** a graphical display (X11 or Wayland). On a headless machine
+  use X forwarding or Xvfb. The CLI works headless and needs no display.
 
 ## Installation
 
-Clone this repository to your local machine with git, then install with
-Python.
+Polyfoto runs fully offline at runtime; no API keys, model files, or LLM/MCP
+services are required.
+
+Clone this repository and install into a virtual environment:
 
 ```bash
-git clone https://github.com/shanedrabing/polyfoto.git
-cd polyfoto
-python setup.py install
+git clone https://github.com/ellipticalshadowfax/polyfoto-gui.git
+cd polyfoto-gui
+python3 -m venv .venv
+source .venv/bin/activate        # Linux/macOS
+# Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install .
 ```
 
-Polyfoto depends on `opencv-python` and `numpy`.
+For development, install in editable mode instead:
+
+```bash
+python -m pip install -e .
+```
+
+After installation, `polyfoto-gui` launches the GUI and `python -m polyfoto`
+runs the CLI. In a source checkout you can also run `python polyfoto.py ...`
+directly.
+
+To build a wheel/sdist locally (the `dist/` directory is gitignored, so a
+fresh clone must build its own):
+
+```bash
+python -m pip install build
+python -m build
+```
+
+`polyfoto-gui` is not yet published on PyPI; install from source as above.
 
 ## Getting Started
 
-Run the program with Python.
+Run the CLI:
 
 ```bash
-python polyfoto.py -f input.png -d sources -o output.png -n 16
+python -m polyfoto -f input.png -d sources -o output.png -n 16
 ```
+
+Or launch the GUI:
+
+```bash
+polyfoto-gui
+```
+
+If you are running from a source checkout without installing, replace
+`python -m polyfoto` with `python polyfoto.py`.
 
 ### Modes
 
@@ -77,47 +121,49 @@ Pass `--mode` to pick the mosaic algorithm.
 
 ```bash
 # strip mode (default)
-python polyfoto.py -f input.png -d sources -o output.png -n 16
+python -m polyfoto -f input.png -d sources -o output.png -n 16
 
 # grid mode, 8 columns
-python polyfoto.py -f input.png -d sources -o output.png -n 16 --mode grid --grid-cols 8
+python -m polyfoto -f input.png -d sources -o output.png -n 16 --mode grid --grid-cols 8
 
 # antimosaic mode (no -d needed; uses the target itself as the tile source)
-python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic
+python -m polyfoto -f input.png -o output.png -n 16 --mode antimosaic
 
 # antimosaic from a different source image
-python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic -a other.png
+python -m polyfoto -f input.png -o output.png -n 16 --mode antimosaic -a other.png
 
 # antimosaic with forbid-reconstruction and a 30% cheat overlay
-python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --forbid-reconstruction 4 --cheat 30
+python -m polyfoto -f input.png -o output.png -n 16 --mode antimosaic --forbid-reconstruction 4 --cheat 30
 
 # grid-style antimosaic from a different source image
-python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --antimosaic-style grid -a other.png
+python -m polyfoto -f input.png -o output.png -n 16 --mode antimosaic --antimosaic-style grid -a other.png
 
 # antimosaic scrambled for a creative effect
-python polyfoto.py -f input.png -o output.png -n 16 --mode antimosaic --scramble
+python -m polyfoto -f input.png -o output.png -n 16 --mode antimosaic --scramble
 
 # auto-tune tile brightness so the mosaic tracks the target's tonal range
-python polyfoto.py -f input.png -d sources -o output.png -n 16 --autotune
+python -m polyfoto -f input.png -d sources -o output.png -n 16 --autotune
 
 # recommend a seamless resolution for a 48x14ft billboard viewed from 250ft
-python polyfoto.py --suggest -D 250 --print-w 576 --print-h 168
+python -m polyfoto --suggest -D 250 --print-w 576 --print-h 168
 
 # render the mosaic at an exact output size (height auto-derives)
-python polyfoto.py -f input.png -d sources -o output.png -n 16 --out-w 8000
+python -m polyfoto -f input.png -d sources -o output.png -n 16 --out-w 8000
 
 # target a 100 megapixel output at a 3:2 aspect, and check tile sharpness
-python polyfoto.py --suggest -D 250 --print-w 576 --print-h 168 --mp 100 --aspect 3:2 --tile-h 3000
+python -m polyfoto --suggest -D 250 --print-w 576 --print-h 168 --mp 100 --aspect 3:2 --tile-h 3000
 ```
 
 ### GUI Usage
 
-Launch the Tkinter interface with either command:
+Launch the Tkinter interface with:
 
 ```bash
-python polyfoto.py --gui
-python polyfoto_gui.py
+polyfoto-gui
 ```
+
+In a source checkout you can also run `python -m polyfoto --gui` or
+`python polyfoto_gui.py`.
 
 Pick a mode, fill in the input/output fields, and press **Run**. Use **Stop**
 to cancel a long run; the progress log and preview update live.
@@ -155,6 +201,9 @@ individual tiles are up- or downscaled given their native pixel height.
 - `--grid-cols` : Grid columns for grid mode. Auto-derived from the aspect
   ratio if omitted.
 - `--recursive` : Include subfolders of the source folder.
+- `--workers` : Worker threads for building. `0` = auto (default), `1` =
+  serial. Parallel building is automatically disabled when `-c` (consume) is
+  greater than `0`.
 - `--suggest` : Print a recommended seamless resolution and exit. Needs
   `-D`, `--print-w` and `--print-h`.
 - `-D`, `--view-distance` : Viewing distance in feet for `--suggest`.
@@ -179,6 +228,18 @@ individual tiles are up- or downscaled given their native pixel height.
 - `-x` : Output folder name for thumbnails. "tmp" by default.
 - `--version` : Print the version and exit.
 - `--gui` : Launch the GUI instead of running from the command line.
+
+## Developer notes
+
+- `polyfoto.py` contains the engine and CLI; `polyfoto_gui.py` contains the
+  Tkinter GUI. See `AGENTS.md` for conventions.
+- Engine functions (`convert_or_load`, `build`, `build_grid`) accept
+  `on_progress=None` (defaults to printing to stdout) and `cancel=None`
+  (a `threading.Event`) hooks so long runs can report status and be stopped.
+- Thumbnail entries are `(name, im, origin_row)` 3-tuples; `origin_row` is
+  `None` for regular folder thumbnails.
+- No test suite is included; verify changes with
+  `python -m py_compile polyfoto.py polyfoto_gui.py` plus a small CLI run.
 
 ## License
 

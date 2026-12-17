@@ -32,7 +32,7 @@ mosaics from any image library.
 - **Tile-detail suggester** (`--suggest --tile-h N`): reports whether tiles are
   up- or downscaled vs their native resolution and the minimum sharp viewing
   distance.
-- **Tkinter GUI** (`python polyfoto.py --gui` or `python polyfoto_gui.py`):
+- **Tkinter GUI** (`polyfoto-gui`, or `python -m polyfoto --gui`):
   mode selector, all options, Stop button, progress log, live output preview,
   and a Suggest popup calculator.
 - **Progress / cancel**: engine functions expose `on_progress` and `cancel`
@@ -42,29 +42,33 @@ mosaics from any image library.
 
 ## Installation
 
-```bash
-pip install --pre polyfoto-gui
-```
-
-Or clone and install from source:
+Polyfoto-gui is not yet published on PyPI. Install from source:
 
 ```bash
 git clone https://github.com/ellipticalshadowfax/polyfoto-gui.git
 cd polyfoto-gui
-pip install .
+python3 -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install .
 ```
 
-Requires Python 3.8+ and will pull in `opencv-python` and `numpy`.
+For development, use `python -m pip install -e .` instead of the last step.
+
+Requires Python 3.8+ and will pull in `opencv-python` and `numpy`. The GUI
+also requires Tkinter (`python3-tk` on Debian/Ubuntu, `python3-tkinter` on
+Fedora) and a display; the CLI works headless. Polyfoto runs fully offline —
+no API keys, model files, or LLM/MCP services are required.
 
 ### Quick start
 
 ```bash
 # CLI
-python polyfoto.py -f target.png -d sources/ -o mosaic.png -n 32
+python -m polyfoto -f target.png -d sources/ -o mosaic.png -n 32
 
 # GUI
 polyfoto-gui
-# or: python polyfoto.py --gui
+# or: python -m polyfoto --gui
 ```
 
 ## Known beta limitations

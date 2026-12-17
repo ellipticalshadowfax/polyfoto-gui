@@ -3,20 +3,23 @@
 ## Project
 
 Polyfoto: Python 3 image-mosaic tool. `polyfoto.py` holds the engine + CLI,
-`polyfoto_gui.py` is a Tkinter GUI (in progress). Deps: `opencv-python`, `numpy`.
+`polyfoto_gui.py` is the Tkinter GUI (complete). Deps: `opencv-python`, `numpy`;
+on Linux the GUI also needs Tkinter (`python3-tk` / `python3-tkinter`).
 
 ## Environment
 
-- Use `.venv/bin/python` for everything — the system Python has no numpy/cv2.
+- Create/use a local venv: `python3 -m venv .venv`, `source .venv/bin/activate`,
+  `python -m pip install -e .`, then `.venv/bin/python` for everything — the
+  system Python has no numpy/cv2.
 - No test suite. Verify with: `python -m py_compile polyfoto.py polyfoto_gui.py`
-  plus functional smoke tests (create a source folder, run the CLI, check output exists).
+  plus functional smoke tests (create a source folder, run `python -m polyfoto ...`,
+  check output exists). Run the GUI with `polyfoto-gui`.
 
-## Current work
+## Status
 
-- Follow `plans/polyfoto-gui-plan.txt` session-by-session (in order). Each
-  session ends by writing its HANDOFF block into that file.
-- Sessite 1 & 2 done: engine refactor + CLI flags. Sessions 3 (GUI) & 4
-  (README + smoke test) remain.
+- All planned sessions are complete; v0.1.0b1 released.
+- `plans/polyfoto-gui-plan.txt` is historical development notes only — not
+  required to install or run, and its paths/venv notes are stale.
 
 ## Conventions
 

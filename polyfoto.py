@@ -802,6 +802,18 @@ if __name__ == "__main__":
                 w / args.print_w, h / args.print_h))
         sys.exit(0)
 
+    mode = args.mode or "strip"
+
+    # validate required arguments for the selected mode
+    missing = [
+        flag for flag, value in (("-f", args.f), ("-o", args.o), ("-n", args.n))
+        if value is None
+    ]
+    if mode != "antimosaic" and args.d is None:
+        missing.append("-d")
+    if missing:
+        parser.error("missing required arguments: " + ", ".join(missing))
+
     # make "tmp" folder if it doesn't exist
     if not os.path.exists(args.x):
         os.makedirs(args.x)
@@ -809,7 +821,6 @@ if __name__ == "__main__":
     # check to see if file_in can be loaded at all
     imread_s(args.f)
 
-    mode = args.mode or "strip"
     forbid = args.forbid_reconstruction or 0
 
     # make thumbnails

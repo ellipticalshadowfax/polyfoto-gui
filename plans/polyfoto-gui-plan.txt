@@ -1,4 +1,10 @@
 ================================================================================
+HISTORICAL DEVELOPMENT PLAN — NOT REQUIRED TO INSTALL OR RUN POLYFOTO-GUI
+Do not follow the paths, versions, or venv notes below; they describe an
+earlier development session. Current setup instructions are in README.md.
+================================================================================
+
+================================================================================
 POLYFOTO-GUI — MOSAIC ENGINE REFACTOR + NEW MODES + TKINTER GUI
 ================================================================================
 
